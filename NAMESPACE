@@ -1,0 +1,8 @@
+# Written by hand (no roxygen). Edit when you export a new function or need a new import.
+export(run_app)
+import(shiny)
+import(bslib)
+importFrom(shinyjs, useShinyjs)
+importFrom(utils, head, tail)
+importFrom(stats, setNames)
+importFrom(rlang, .data)

@@ -1,0 +1,29 @@
+Package: QualiCodeR
+Title: Point-and-Click Qualitative Coding
+Version: 0.1.0
+Authors@R: 
+    person("cacostakis", role = c("aut", "cre"))
+Description: A 'shiny' app for qualitative coding. Upload text, highlight passages
+    and attach codes, group codes into themes, and review everything in a codebook.
+URL: https://github.com/cacostakis/QualiCodeR
+BugReports: https://github.com/cacostakis/QualiCodeR/issues
+License: file LICENSE
+Encoding: UTF-8
+Depends: R (>= 4.1.0)
+Imports:
+    bslib,
+    DT,
+    dplyr,
+    htmltools,
+    jsonlite,
+    officer,
+    purrr,
+    rlang,
+    readr,
+    shiny,
+    shinyjs,
+    stats,
+    tibble,
+    utils
+Suggests:
+    pkgload

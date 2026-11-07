@@ -1,0 +1,1206 @@
+app_server <- function(input, output, session) {
+
+#_____________________________ PAGE SET UP:  Uploads, Doc Viewer, Codebook, Themes
+pages <- c(go_upload = "upload", go_step2 = "step2", go_codebook = "codebook", go_themes = "themes_panel")
+show_page <- function(btn) {
+  nav_select("page", pages[[btn]])
+  purrr::walk(names(pages), \(b) shinyjs::toggleClass(b, "active", condition = b == btn))
+}
+purrr::walk(names(pages), \(b) observeEvent(input[[b]], show_page(b), ignoreInit = TRUE))
+shinyjs::runjs("$('#go_upload').addClass('active');")
+  
+#_____________________________ LOADED FILES dropdown (now in the doc viewer)
+observe({
+  updateSelectInput(session, "active_file", choices = store$files$qcoder_file_name)  # CHANGED
+})
+
+
+# _____________________________________________
+# Input files
+output$file_ui <- renderUI({
+  fileInput(
+    inputId  = "files",
+    label    = "Choose file(s)",
+    multiple = !input$file_type %in% c("csv_wide", "project"),
+    accept   = switch(input$file_type, docx = ".docx", project = ".rds", ".csv")
+  )
+})
+
+# _________________________________________________
+# LOADED FILES -- transformations / storing
+  
+# ---- STORE: one row per document and codes -------------------------------------------
+store <- reactiveValues(
+  files = tibble::tibble(qcoder_file_name = character()),
+  codes = tibble::tibble(
+    segment_id       = integer(),
+    qcoder_file_name = character(),
+    char_start       = integer(),
+    char_end         = integer(),
+    quote            = character(),
+    code             = character(),
+    comment          = character(),
+    created          = character(),
+    coder            = character()
+  ),
+  themes      = empty_themes(),
+  theme_codes = empty_theme_codes()
+)
+
+pending <- reactiveVal(NULL)
+
+add_to_store <- function(new) {
+  dupes <- new$qcoder_file_name[new$qcoder_file_name %in% store$files$qcoder_file_name]
+  if (length(dupes) > 0) {
+    showNotification(paste("Cannot upload, already loaded:", paste(dupes, collapse = ", ")),
+                      type = "error")
+  }
+  added <- dplyr::filter(new, !qcoder_file_name %in% store$files$qcoder_file_name)
+  store$files <- dplyr::bind_rows(store$files, added)
+  if (nrow(added) > 0)
+    showNotification(paste0(nrow(added), " file(s) uploaded"), duration = 2, type = "message")
+}
+
+safely_build <- function(expr) {
+  tryCatch(expr, error = function(e) {
+    showNotification(paste("Upload failed:", conditionMessage(e)), type = "error")
+    NULL
+  })
+
+}
+
+# ---- UPLOAD BUTTON ----------------------------------------------------------
+observeEvent(input$upload_btn, {
+  req(input$files)
+  type  <- input$file_type
+  files <- input$files[, c("name", "datapath")]
+
+  # DETECT IF UPLOAD IS A PROJECT
+if (type == "project") {
+    if (isTRUE(dirty_srv())) {                       # unsaved work: ask before replacing it
+      pending_project(files$datapath[1])
+      showModal(modalDialog(
+        title = "Open a different project?",
+        p("Your current project has changes you have not saved to a file. Opening this one replaces it."),
+        p(class = "text-muted small", "To keep them, click Cancel, then Save project, and open this file again."),
+        footer = tagList(modalButton("Cancel"),
+                         actionButton("confirm_open_project", "Open anyway", class = "btn-danger")),
+        easyClose = TRUE))
+      return()
+    }
+    load_project_file(files$datapath[1])
+    shinyjs::reset("files")
+    return()
+  }
+  # DETECT IF UPLOAD IS A WIDE CSV
+  if (type != "csv_wide") {
+    dupes <- files$name[files$name %in% store$files$qcoder_file_name]              # CHANGED
+    if (length(dupes) > 0) {
+      showNotification(paste("Cannot upload, already loaded:", paste(dupes, collapse = ", ")),
+                        type = "error")
+    }
+    files <- dplyr::filter(files, !name %in% store$files$qcoder_file_name)         # CHANGED
+  }
+  req(nrow(files) > 0)
+  
+  # DETECT IF UPLOAD IS A DOCX
+  if (type == "docx") {
+    new <- safely_build(build_docx(files))
+    if (!is.null(new)) add_to_store(new)
+    shinyjs::reset("files")
+    return()
+  }
+
+  cols <- files$datapath |>
+    purrr::map(\(p) names(readr::read_csv(p, n_max = 0, show_col_types = FALSE))) |>
+    purrr::reduce(intersect)
+  cols <- cols[!startsWith(cols, "qcoder_")]
+
+  if (length(cols) == 0) {
+    showNotification("These files share no column names. Upload files with a common text column, or upload them separately.",
+                      type = "error")
+    shinyjs::reset("files")
+    return()
+  }
+
+  pending(list(type = type, files = files))
+  showModal(upload_modal(type, cols))
+  shinyjs::reset("files")
+})
+
+# ---- CONFIRM BUTTON IN THE POP-UP (unchanged) -------------------------------
+observeEvent(input$confirm_upload, {
+  p <- pending()
+  req(p)
+
+  if (p$type == "csv_long") {
+    if (is.null(input$text_col)) {
+      showNotification("Choose the text column first.", type = "warning"); return()
+    }
+    new <- safely_build(build_csv_long(p$files, input$text_col))
+  } else {
+    if (is.null(input$case_col) || length(input$text_cols) == 0) {
+      showNotification("Choose a case column and at least one text column.", type = "warning"); return()
+    }
+    if (input$case_col %in% input$text_cols) {
+      showNotification("The case column can't also be a text column.", type = "error"); return()
+    }
+    new <- safely_build(build_csv_wide(p$files, input$case_col, input$text_cols))
+  }
+
+  if (is.null(new)) return()
+  add_to_store(new)
+  pending(NULL)
+  removeModal()
+})
+
+
+#_____________________________ Droparrow 2: CODE TEXT
+
+# Interact with the document text 
+doc_text <- reactive({
+  req(input$active_file)
+  store$files |>
+    dplyr::filter(qcoder_file_name == input$active_file) |>
+    dplyr::pull(qcoder_text)
+})
+
+# Ensure there is a selected file for coding (message in text viewer if no selection)
+output$doc_view <- renderText({
+  validate(need(input$active_file, "Select a loaded file in the left sidebar."))
+  doc_text()
+})
+
+# Output the select text
+output$sel_preview <- renderText({
+  sel <- input$sel
+  if (is.null(sel)) return("Nothing selected.")
+  paste0("Characters ", sel$start, "-", sel$end, ": ",
+         substr(substr(doc_text(), sel$start, sel$end), 1, 80))
+})
+
+# Link a code to theme names (existing names are reused, new names create a theme).
+# Additive: it never removes the code from themes it is already in.
+add_code_to_themes <- function(code, theme_names) {
+  picked <- unique(trimws(theme_names)); picked <- picked[nzchar(picked)]
+  if (length(picked) == 0) return()
+  themes <- store$themes; ids <- integer()
+  for (nm in picked) {
+    hit <- match(tolower(nm), tolower(themes$theme))
+    if (is.na(hit)) {
+      id <- max(c(0L, themes$theme_id)) + 1L
+      themes <- dplyr::bind_rows(themes, tibble::tibble(theme_id = id, theme = nm, parent_id = NA_integer_, created = as.character(Sys.time())))
+    } else id <- themes$theme_id[hit]
+    ids <- c(ids, id)
+  }
+  store$themes <- themes
+  store$theme_codes <- dplyr::bind_rows(store$theme_codes, tibble::tibble(theme_id = unique(ids), code = code)) |>
+    dplyr::distinct()
+}
+
+# The theme choices in the right bar follow the themes table
+observe({
+  updateSelectizeInput(session, "code_themes", choices = store$themes$theme)
+})
+
+
+# ---- CODE BLOCKS: every code on or overlapping the text; click one to jump to its text, x deletes it ----
+block_area  <- reactiveVal(NULL)   # list(start, end): the dragged text, or the clicked character
+sel_seg     <- reactiveVal(NULL)   # segment_id of the block that is selected (green)
+ignore_null <- reactiveVal(FALSE)  # skip one "selection cleared" that we caused ourselves
+hl_del_id   <- reactiveVal(NULL)
+ 
+segs_in_area <- reactive({
+  a <- block_area()
+  if (is.null(a)) return(store$codes[0, ])
+  store$codes |>
+    dplyr::filter(qcoder_file_name == input$active_file, char_start <= a$end, char_end >= a$start) |>
+    dplyr::arrange(char_start)
+})
+ 
+select_seg <- function(id) {
+  row <- store$codes[store$codes$segment_id == id, ]
+  req(nrow(row) == 1)
+  sel_seg(id)
+  session$sendCustomMessage("hold_range", list(start = row$char_start, end = row$char_end))
+}
+ 
+observeEvent(input$hl_pos, {                 # a plain click on the text
+  pos <- input$hl_pos$pos
+  sel_seg(NULL)
+  if (is.null(pos)) { block_area(NULL); return() }
+  block_area(list(start = pos, end = pos))
+  segs <- segs_in_area()
+  if (nrow(segs) == 1) select_seg(segs$segment_id)       # only one code here: no second click
+})
+ 
+observeEvent(input$sel, {                    # a new drag (or a cleared selection) restarts the blocks
+  s <- input$sel
+  if (is.null(s)) {
+    if (isTRUE(ignore_null())) { ignore_null(FALSE); return() }
+    block_area(NULL); sel_seg(NULL); return()
+  }
+  id <- sel_seg()
+  if (!is.null(id)) {                        # our own jump to a block's text: keep the blocks
+    r <- store$codes[store$codes$segment_id == id, ]
+    if (nrow(r) == 1 && r$char_start == s$start && r$char_end == s$end) return()
+  }
+  block_area(list(start = s$start, end = s$end)); sel_seg(NULL)
+}, ignoreNULL = FALSE)
+ 
+observeEvent(input$active_file, { block_area(NULL); sel_seg(NULL) })
+observeEvent(input$hl_codesel, select_seg(input$hl_codesel))
+ 
+output$focus_panel <- renderUI({
+  segs <- segs_in_area(); sid <- sel_seg(); out <- list()
+  if (nrow(segs) > 0) {
+    blocks <- lapply(seq_len(nrow(segs)), function(i) {
+      id <- segs$segment_id[i]
+      q <- substr(segs$quote[i], 1, 80)
+      tags$span(
+        class = "badge me-1 mb-1", title = q,
+        style = paste0("cursor: pointer; font-size: 0.85rem; ",
+                       if (isTRUE(id == sid)) "background-color: #49ac57; color: #fff;"
+                       else "background-color: #c9c9c8; color: #2b2b34;"),
+        onclick = sprintf("Shiny.setInputValue('hl_codesel', %d, {priority: 'event'})", id),
+        unname(code_labels()[segs$code[i]]),
+        tags$span(class = "ms-1", style = "font-weight: bold;", title = "Delete this code (its quote and comment)",
+          onclick = sprintf("event.stopPropagation(); Shiny.setInputValue('hl_del', %d, {priority: 'event'})", id),
+          "\u00d7"))
+    })
+    out <- c(out, list(div(class = "mb-2",
+      tags$small(class = "text-muted", "Codes on this text (click one to jump to its text):"), tags$br(), blocks)))
+  }
+  if (!is.null(sid) && sid %in% segs$segment_id) {
+    row <- segs[segs$segment_id == sid, ]
+    out <- c(out, list(p(class = "small",
+      tags$strong(paste0("Comment on '", row$code, "': ")),
+      if (!is.na(row$comment) && nzchar(row$comment)) row$comment else tags$em("none"))))
+  }
+  tagList(out)
+})
+ 
+observeEvent(input$hl_del, {
+  hl_del_id(input$hl_del)
+  row <- store$codes[store$codes$segment_id == input$hl_del, ]
+  req(nrow(row) == 1)
+  showModal(modalDialog(
+    title = paste0("Delete '", row$code, "'?"),
+    "This deletes the coded quote and its comment. It cannot be undone.",
+    footer = tagList(modalButton("Cancel"),
+                     actionButton("confirm_hl_del", "Delete", class = "btn-danger")),
+    easyClose = TRUE))
+})
+observeEvent(input$confirm_hl_del, {
+  id <- hl_del_id(); req(id)
+  was_selected <- isTRUE(sel_seg() == id)
+  nm <- store$codes$code[store$codes$segment_id == id]
+  store$codes <- dplyr::filter(store$codes, segment_id != id)
+  removeModal()
+  showNotification(paste0("'", nm[1], "' deleted."), duration = 3)
+  if (was_selected) {                        # its text was held: drop the selection, keep the other blocks
+    sel_seg(NULL)
+    if (!is.null(input$sel)) ignore_null(TRUE)
+    session$sendCustomMessage("clear_sel", list())
+  }
+})
+ 
+
+coder_names <- reactiveVal(character())
+coder_now <- function() { x <- input$coder; if (length(x) == 0) "" else tail(x, 1) }
+observeEvent(input$coder, {
+  if (length(input$coder) > 1)                       # one coder at a time: keep the newest pick
+    updateSelectizeInput(session, "coder", selected = tail(input$coder, 1))
+  if (nzchar(coder_now())) coder_names(union(coder_names(), coder_now()))
+}, ignoreNULL = FALSE)
+observe({
+  nm <- sort(unique(c(store$codes$coder, coder_names())))
+  nm <- nm[!is.na(nm) & nzchar(nm)]
+  updateSelectizeInput(session, "coder", choices = nm, selected = isolate(coder_now()))
+})
+  
+  
+# Add one code to the held selection (used by both the text box and the code buttons)
+apply_code <- function(code) {
+  sel <- input$sel
+  if (is.null(sel)) {
+    showNotification("Highlight some text in the transcript first.", type = "warning"); return()
+  }
+  if (!nzchar(code)) {
+    showNotification("Type a code name first.", type = "warning"); return()
+  }
+
+  # check if coder username has been entered prior to new quote being added
+  if (!nzchar(coder_now())) {
+    showNotification("Choose or type your name under 'Coder' first.", type = "warning"); return()
+  }
+
+  this_code <- code
+  overlap <- dplyr::filter(store$codes, qcoder_file_name == input$active_file,
+                           code == this_code, char_start <= sel$end, char_end >= sel$start)
+  if (nrow(overlap) > 0) {                       # same code on any overlapping text is not allowed
+    showNotification(paste0("'", this_code, "' already covers part of this text."),
+                     type = "warning", duration = 3)
+    return()
+  }
+  
+  new <- tibble::tibble(
+    segment_id       = max(c(0L, store$codes$segment_id)) + 1L,
+    qcoder_file_name = input$active_file,
+    char_start       = as.integer(sel$start),
+    char_end         = as.integer(sel$end),
+    quote            = substr(doc_text(), sel$start, sel$end),   # quote comes from the stored text
+    code             = code,
+    comment          = trimws(input$comment),  
+    created          = as.character(Sys.time())
+  )
+  store$codes <- dplyr::bind_rows(store$codes, new)
+  add_code_to_themes(code, input$code_themes)
+  updateSelectizeInput(session, "code_themes", selected = character(0))
+  updateTextInput(session, "new_code", value = "")
+  updateTextAreaInput(session, "comment", value = "")
+}
+
+observeEvent(input$add_code,  apply_code(trimws(input$new_code)))   # typed
+
+# The list of existing codes (all files), rebuilt whenever a code is added
+observe({
+  updateSelectInput(session, "pick_code", choices = sort(unique(store$codes$code)))
+})
+observeEvent(input$pick_code_click, apply_code(input$pick_code_click))
+
+# Observe selection of code, and if so, clear text selection
+observeEvent(input$active_file, session$sendCustomMessage("clear_sel", list()))
+
+# Remember which code or theme is open (by name, so it survives re-sorting and rebuilds)
+keep_code <- reactiveVal(NULL)
+keep_theme <- reactiveVal(NULL)              # a clicked theme row (its quotes are listed on the right)
+
+# ---- GROUPED CODEBOOK TABLE: themes on top (coloured), their codes indented, ungrouped codes below ----
+collapsed <- reactiveVal(character())            # themes whose codes are hidden
+ 
+# One row per table line: kind is "theme" or "code". Order inside themes and below = code_summary()
+# (most frequent first). For A-Z instead, add  |> dplyr::arrange(code)  after each  s |> dplyr::filter(...)
+display_tbl <- reactive({
+  s    <- code_summary()
+  th   <- dplyr::arrange(store$themes, theme)
+  link <- store$theme_codes |>
+    dplyr::inner_join(store$themes, by = "theme_id") |>
+    dplyr::select(theme, code)
+  code_rows <- function(df, parent) {
+    if (nrow(df) == 0) return(NULL)
+    tibble::tibble(kind = "code", name = df$code, parent = parent,
+                   n_codes = df$n_codes, n_cases = df$n_cases, themes = df$theme)
+  }
+  grouped <- purrr::map(th$theme, function(t) {
+    kids <- dplyr::filter(s, code %in% link$code[link$theme == t])
+    head <- tibble::tibble(kind = "theme", name = t, parent = NA_character_,
+                           n_codes = NA_integer_, n_cases = NA_integer_, themes = "")
+    dplyr::bind_rows(head, if (t %in% collapsed()) NULL else code_rows(kids, t))
+  })
+  loose <- code_rows(dplyr::filter(s, !code %in% link$code), NA_character_)
+  dplyr::bind_rows(grouped, loose)
+})
+ 
+# The code in table row i (NULL for a theme row)
+row_code <- function(i) {
+  d <- display_tbl()
+  if (length(i) == 1 && i >= 1 && i <= nrow(d) && d$kind[i] == "code") d$name[i] else NULL
+}
+ 
+# The theme in table row i (NULL for a code row)
+row_theme <- function(i) {
+  d <- display_tbl()
+  if (length(i) == 1 && i >= 1 && i <= nrow(d) && d$kind[i] == "theme") d$name[i] else NULL
+}
+
+observeEvent(input$codebook_tbl_rows_selected, {
+  keep_code(row_code(input$codebook_tbl_rows_selected))
+  keep_theme(row_theme(input$codebook_tbl_rows_selected))
+}, ignoreNULL = FALSE)
+
+ 
+observeEvent(input$toggle_theme, {               # the arrow next to a theme
+  cur <- collapsed(); x <- input$toggle_theme
+  collapsed(if (x %in% cur) setdiff(cur, x) else c(cur, x))
+})
+ 
+# Left table: whole row is clickable, and the open code is re-selected after each rebuild
+output$codebook_tbl <- DT::renderDT({
+  d    <- display_tbl()
+  k    <- isolate(keep_code())
+  keep <- which(d$kind == "code" & d$name == if (is.null(k)) "" else k)[1]   # NA if nothing is open
+  kt   <- isolate(keep_theme())
+  if (is.na(keep)) keep <- which(d$kind == "theme" & d$name == if (is.null(kt)) "" else kt)[1]   # or the open theme
+  esc  <- function(x) htmltools::htmlEscape(x, attribute = TRUE)
+  name_html <- dplyr::case_when(
+    d$kind == "theme" ~ paste0(
+      "<span style='white-space:nowrap;'><span class='qc-arrow' data-theme='", esc(d$name), "' style='cursor:pointer; display:inline-block; width:1.3em;'>",
+      ifelse(d$name %in% collapsed(), "\u25b8", "\u25be"), "</span><strong>", esc(d$name), "</strong></span>"),
+    !is.na(d$parent) ~ paste0("<span style='white-space:nowrap;'><span style='display:inline-block; width:1.8em;'></span>", esc(d$name),
+      " <span style='opacity:0.6;'>(", esc(d$parent), ")</span></span>"),    TRUE ~ esc(d$name))
+  tibble::tibble(
+    `Code name`         = name_html,
+    `Code frequency`    = ifelse(d$kind == "theme", "", as.character(d$n_codes)),
+    `Frequency by case` = ifelse(d$kind == "theme", "", as.character(d$n_cases)),
+    Level               = ifelse(d$kind == "theme", "Theme", "Code"),
+    Theme               = esc(d$themes)
+  ) |>
+    DT::datatable(
+      rownames  = FALSE, escape = FALSE,
+      selection = list(mode = "single", selected = if (is.na(keep)) NULL else keep),
+      options   = list(
+        paging = FALSE, searching = FALSE, ordering = FALSE,     # ordering off: it would scramble the groups
+        columnDefs = list(list(className = "dt-right", targets = c(1, 2))),
+        rowCallback = DT::JS("function(row, data) { if (data[3] === 'Theme') { $('td', row).css('color', '#49ac57'); } }")
+      )
+    )
+})
+
+# The open code (NULL if none, or if its last quote was deleted)
+selected_code <- reactive({
+  k <- keep_code()
+  if (!is.null(k) && k %in% code_summary()$code) k else NULL
+})
+
+# The open theme (NULL if none, or if it no longer exists)
+selected_theme <- reactive({
+  k <- keep_theme()
+  if (!is.null(k) && k %in% store$themes$theme) k else NULL
+})
+
+# Quotes shown on the right: the open code's quotes, or, for an open theme, the quotes of all its codes
+# (including codes in themes nested under it)
+quote_segs <- reactive({
+  sel_code <- selected_code()
+  if (!is.null(sel_code)) return(dplyr::filter(store$codes, code == sel_code))
+  th_name <- selected_theme(); if (is.null(th_name)) return(NULL)
+  th  <- store$themes
+  id  <- th$theme_id[th$theme == th_name][1]
+  ids <- c(id, th_descendants(th, id))
+  codes_in <- store$theme_codes$code[store$theme_codes$theme_id %in% ids]
+  dplyr::filter(store$codes, code %in% codes_in) |>
+    dplyr::arrange(code, qcoder_file_name, char_start)
+})
+
+# Display label of each code: "beta (Barriers, Trust)" if it is in themes, else just the name (appearance only)
+code_labels <- reactive({
+  th <- store$theme_codes |>
+    dplyr::inner_join(store$themes, by = "theme_id") |>
+    dplyr::group_by(code) |>
+    dplyr::summarise(themes = paste(sort(theme), collapse = ", "), .groups = "drop")
+  all_codes <- unique(store$codes$code)
+  lab <- stats::setNames(all_codes, all_codes)
+  hit <- match(th$code, all_codes)
+  lab[hit[!is.na(hit)]] <- paste0(th$code[!is.na(hit)], " (", th$themes[!is.na(hit)], ")")
+  lab
+})
+
+
+# Send this file's coded segments to the browser to paint (IPA green, darker where codes overlap)
+observe({
+  req(input$active_file)
+  segs <- dplyr::filter(store$codes, qcoder_file_name == input$active_file)
+  session$sendCustomMessage("paint_codes", list(
+    id    = as.list(segs$segment_id),
+   code  = as.list(segs$code),
+   label = as.list(unname(code_labels()[segs$code])),
+   start = as.list(segs$char_start),
+   end   = as.list(segs$char_end)
+  ))
+})
+
+
+#_____________________________ Droparrow 3: CODE BOOK
+
+# One row per code: counts plus a list-column of every quote (tidyverse: group_by + summarise)
+code_summary <- reactive({
+  theme_lookup <- store$theme_codes |>
+    dplyr::inner_join(store$themes, by = "theme_id") |>
+    dplyr::group_by(code) |>
+    dplyr::summarise(theme = paste(sort(theme), collapse = ", "), .groups = "drop")
+
+  store$codes |>
+    dplyr::group_by(code) |>
+    dplyr::summarise(
+      n_codes = dplyr::n(),
+      n_cases = dplyr::n_distinct(qcoder_file_name),
+      quotes  = list(quote),
+      .groups = "drop"
+    ) |>
+    dplyr::left_join(theme_lookup, by = "code") |>
+    dplyr::mutate(theme = dplyr::coalesce(theme, ""), level = "Basic code") |>
+    dplyr::arrange(dplyr::desc(n_codes), code)
+})
+
+
+
+# Right panel: the quotes for the clicked row
+
+# Card header: "{code} quotes:"
+output$quotes_header <- renderText({
+  sel_code <- selected_code()
+  th_name  <- selected_theme()
+  if (!is.null(sel_code)) paste0("Quotes from code '", sel_code, "'")
+  else if (!is.null(th_name)) paste0("Quotes from theme '", th_name, "'")
+  else "Quotes"})
+
+# Checkbox list: one entry per coded segment of the clicked code
+output$quote_list <- renderUI({
+    segs <- quote_segs()
+  if (is.null(segs)) return(p(class = "text-muted", "Click a code or theme to see its quoted segments."))
+  if (nrow(segs) == 0) return(p(class = "text-muted", "No quotes yet."))
+  by_theme <- is.null(selected_code())                       # theme view mixes codes, so name each quote's code
+  tagList(
+    tags$style(HTML("
+      .qcoder-quotes { font-size: 0.85rem; }
+      .qcoder-quotes .q-coder { color: var(--bs-primary); }
+      .qcoder-quotes .checkbox { margin: 0; padding: 5px 0; border-bottom: 1px solid var(--bs-border-color); }
+      .qcoder-quotes .checkbox label { display: flex; align-items: flex-start; gap: 8px; width: 100%; margin: 0; }
+      .qcoder-quotes .checkbox label > span { display: flex; flex: 1; justify-content: space-between; gap: 12px; }
+      .qcoder-quotes .q-text { flex: 1; white-space: pre-wrap; }
+      .qcoder-quotes .q-file { flex: 0 1 38%; color: var(--bs-secondary-color); font-size: 0.78rem; overflow-wrap: anywhere; text-align: right; }
+    ")),
+    div(
+      class = "qcoder-quotes",
+      checkboxGroupInput(
+        "quote_ids", label = NULL, width = "100%",
+        choiceValues = segs$segment_id,                      # the id each action will use
+        choiceNames  = lapply(seq_len(nrow(segs)), \(i) tagList(
+          span(class = "q-text", segs$quote[i]),
+          span(class = "q-file", if (by_theme) tagList(tags$strong(segs$code[i]), br()), segs$qcoder_file_name[i],              if (!is.na(segs$coder[i]) && nzchar(segs$coder[i]))
+                tagList(br(), span(class = "q-coder", icon("user"), " ", segs$coder[i])))
+        ))
+      )
+    )
+  )
+})
+
+#_______  SIDE BAR WITH QUOTES ______
+# Buttons: placeholders until each action is built
+# Ids of the quotes checked when a button was clicked (popups act on these)
+action_ids <- reactiveVal(integer())
+
+# ---- DELETE ----------------------------------------------------------------
+observeEvent(input$q_delete, {
+  ids <- as.integer(input$quote_ids)
+  if (length(ids) == 0) {
+    showNotification("Check at least one quote first.", type = "warning"); return()
+  }
+  action_ids(ids)
+  showModal(modalDialog(
+    title  = "Delete quotes",
+    paste0("Are you sure you want to delete ", length(ids),
+           if (length(ids) == 1) " quote?" else " quotes?"),
+    footer = tagList(modalButton("Cancel"),
+                     actionButton("confirm_delete", "Delete", class = "btn-danger")),
+    easyClose = TRUE
+  ))
+})
+
+observeEvent(input$confirm_delete, {
+  ids <- action_ids()
+  store$codes <- dplyr::filter(store$codes, !segment_id %in% ids)
+  removeModal()
+  showNotification(paste("Deleted", length(ids), "quote(s)."))
+})
+
+# ---- ADD COMMENT -----------------------------------------------------------
+observeEvent(input$q_comment, {
+  ids <- as.integer(input$quote_ids)
+  if (length(ids) == 0) {
+    showNotification("Check at least one quote first.", type = "warning"); return()
+  }
+  action_ids(ids)
+
+  if (length(ids) == 1) {
+    # one quote: show its existing comment, edit or add to it
+    current <- store$codes$comment[store$codes$segment_id == ids][1]
+    if (is.na(current)) current <- ""
+    hint <- NULL
+  } else {
+    # several quotes: box starts empty, new text is ADDED after each quote's existing comment
+    current <- ""
+    hint <- p(class = "text-muted",
+              paste("The text you type will be added after the existing comment on each of the",
+                    length(ids), "checked quotes."))
+  }
+
+  showModal(modalDialog(
+    title = "Add comment",
+    hint,
+    textAreaInput("comment_text", NULL, value = current, rows = 4, width = "100%"),
+    footer = tagList(modalButton("Cancel"),
+                     actionButton("confirm_comment", "Save comment", class = "btn-primary")),
+    easyClose = TRUE
+  ))
+})
+
+observeEvent(input$confirm_comment, {
+  ids <- action_ids()
+  txt <- trimws(input$comment_text)
+
+  if (length(ids) > 1 && !nzchar(txt)) { removeModal(); return() }   # nothing to add
+
+  store$codes <- dplyr::mutate(
+    store$codes,
+    comment = dplyr::case_when(
+      !segment_id %in% ids               ~ comment,                          # not selected: untouched
+      length(ids) == 1                   ~ txt,                              # single: box holds old + new
+      is.na(comment) | comment == ""     ~ txt,                              # several, no old comment
+      TRUE                               ~ paste(comment, txt, sep = "\n")   # several: append
+    )
+  )
+  removeModal()
+  showNotification(paste("Comment saved on", length(ids), "quote(s)."))
+})
+
+  # ---- CHANGE CODER ----------------------------------------------------------
+observeEvent(input$q_coder, {
+  ids <- as.integer(input$quote_ids)
+  if (length(ids) == 0) {
+    showNotification("Check at least one quote first.", type = "warning"); return()
+  }
+  action_ids(ids)
+  now <- unique(store$codes$coder[store$codes$segment_id %in% ids])
+  now <- if (length(now) == 1 && !is.na(now) && nzchar(now)) now else character(0)
+  nm  <- sort(unique(c(store$codes$coder, coder_names())))
+  nm  <- nm[!is.na(nm) & nzchar(nm)]
+  showModal(modalDialog(
+    title = "Change coder",
+    p(class = "text-muted", paste("Sets the coder on the", length(ids), "checked quote(s).")),
+    selectizeInput("coder_new", NULL, choices = nm, selected = now, multiple = TRUE, width = "100%",
+                   options = list(create = TRUE, plugins = list("remove_button"),
+                                  placeholder = "Select or type a name")),
+    footer = tagList(modalButton("Cancel"),
+                     actionButton("confirm_coder", "Save coder", class = "btn-primary")),
+    easyClose = TRUE
+  ))
+})
+
+observeEvent(input$confirm_coder, {
+  ids <- action_ids()
+  nm  <- trimws(if (length(input$coder_new) == 0) "" else tail(input$coder_new, 1))
+  if (!nzchar(nm)) { showNotification("Choose or type a name first.", type = "warning"); return() }
+  store$codes <- dplyr::mutate(store$codes, coder = dplyr::if_else(segment_id %in% ids, nm, coder))
+  coder_names(union(coder_names(), nm))
+  removeModal()
+  showNotification(paste("Coder set on", length(ids), "quote(s)."))
+})
+  
+# ---- SEE CASE: the quote in context (100 words either side) -----------------
+observeEvent(input$q_context, {
+  ids <- as.integer(input$quote_ids)
+  if (length(ids) != 1) {
+    showNotification("Check exactly one quote to see it in context.", type = "warning"); return()
+  }
+  row  <- dplyr::filter(store$codes, segment_id == ids)
+  full <- store$files |>
+    dplyr::filter(qcoder_file_name == row$qcoder_file_name) |>
+    dplyr::pull(qcoder_text)
+  ctx <- context_parts(full, row$char_start, row$char_end, n_words = 100)
+
+  # built as one HTML string so no stray spaces appear (the box keeps line breaks)
+  body <- HTML(paste0(
+    "<div style='white-space: pre-wrap; line-height: 1.7;'>",
+    if (ctx$cut_before) "\u2026 " else "",
+    htmltools::htmlEscape(ctx$before),
+    "<mark style='background-color: rgba(73, 172, 87, 0.35); padding: 0 2px;'>",
+    htmltools::htmlEscape(ctx$quote), "</mark>",
+    htmltools::htmlEscape(ctx$after),
+    if (ctx$cut_after) " \u2026" else "",
+    "</div>"
+  ))
+  showModal(modalDialog(
+    title = paste0(row$code, " | ", row$qcoder_file_name),
+    body, size = "l", easyClose = TRUE, footer = modalButton("Close")
+  ))
+})
+
+
+
+
+
+# ---- ADD A CODE TO AN EXISTING THEME -----------------------------------------------------------
+# Acts on the code open in the table (the row you clicked)
+selected_or_warn <- function() {
+  code <- selected_code()
+  if (is.null(code)) showNotification("Click a code in the table first.", type = "warning")
+  code
+}
+
+# ---- EDIT THEMES of the open code: blocks with an x; Enter or Save applies ----
+observeEvent(input$t_theme, {
+  code <- selected_or_warn(); req(code)
+  current <- store$themes$theme[store$themes$theme_id %in% store$theme_codes$theme_id[store$theme_codes$code == code]]
+  showModal(modalDialog(
+    title = paste0("Themes for '", code, "'"),
+    selectizeInput("theme_pick", NULL, width = "100%",
+      choices = store$themes$theme, selected = current, multiple = TRUE,
+      options = list(create = TRUE, plugins = list("remove_button"),
+                     placeholder = "Click to choose a theme, or type a new one")),
+    p(class = "text-muted small", "Click \u00d7 on a block to remove it. Enter saves."),
+    footer = tagList(modalButton("Cancel"),
+                     actionButton("confirm_theme_edit", "Save", class = "btn-primary")),
+    easyClose = TRUE))
+})
+
+
+observeEvent(input$confirm_theme_edit, {
+  this_code <- selected_code(); req(this_code)
+  picked <- unique(trimws(input$theme_pick)); picked <- picked[nzchar(picked)]
+  themes <- store$themes; ids <- integer()
+  for (nm in picked) {
+    hit <- match(tolower(nm), tolower(themes$theme))
+    if (is.na(hit)) {
+      id <- max(c(0L, themes$theme_id)) + 1L
+      themes <- dplyr::bind_rows(themes, tibble::tibble(theme_id = id, theme = nm, parent_id = NA_integer_, created = as.character(Sys.time())))
+    } else id <- themes$theme_id[hit]
+    ids <- c(ids, id)
+  }
+  ids <- unique(ids)
+  store$themes <- themes
+  store$theme_codes <- store$theme_codes |>
+    dplyr::filter(code != this_code) |>
+    dplyr::bind_rows(tibble::tibble(theme_id = ids, code = rep(this_code, length(ids))))
+  removeModal()
+  showNotification(if (length(ids) == 0) paste0("'", this_code, "' is no longer in any theme.")
+    else paste0("Themes for '", this_code, "': ", paste(themes$theme[match(ids, themes$theme_id)], collapse = ", ")))
+})
+
+
+# ---- MERGE: click Merge, then click the code to merge INTO -----------------------
+merge_from <- reactiveVal(NULL)   # the code being merged away (set by the Merge button)
+merge_to   <- reactiveVal(NULL)   # the code it is merged into (set by the second click)
+
+observeEvent(input$t_merge, {
+  code <- selected_or_warn(); req(code)
+  merge_from(code)
+  showNotification(
+    ui = tagList(paste0("Merging '", code, "'. Now click the code to merge it into. "),
+                 actionLink("merge_cancel", "Cancel")),
+    duration = NULL, id = "merge_msg", type = "message"
+  )
+})
+
+observeEvent(input$merge_cancel, {
+  merge_from(NULL)
+  removeNotification("merge_msg")
+})
+
+observeEvent(input$codebook_tbl_rows_selected, {        # the second click
+  from <- merge_from(); req(from)
+  into <- row_code(input$codebook_tbl_rows_selected); req(into)     # a theme row does nothing
+
+  if (identical(into, from)) return()
+  merge_to(into)
+  showModal(modalDialog(
+    title = "Merge codes",
+    paste0("Merge '", from, "' into '", into, "'? Every quote coded '", from, "' will be coded '",
+           into, " [merged]', and '", from, "' will be removed. Overlapping quotes are combined."),
+    p(strong("This cannot be undone."),
+      " The quotes cannot be moved back into the original codes afterwards."),
+    footer = tagList(modalButton("Cancel"),
+                     actionButton("confirm_merge", "Merge", class = "btn-primary"))
+  ))
+})
+
+observeEvent(input$confirm_merge, {
+  from <- merge_from(); into <- merge_to(); req(from, into)
+
+  # tag the kept code (but don't add the tag twice)
+  new_name <- if (grepl(" \\[merged\\]$", into)) into else paste0(into, " [merged]")
+
+  codes <- dplyr::mutate(store$codes,
+                         code = dplyr::if_else(code %in% c(from, into), new_name, code))
+  store$codes <- merge_overlaps(codes, store$files, new_name)
+  store$theme_codes <- store$theme_codes |>               # themes carry over to the merged code
+    dplyr::mutate(code = dplyr::if_else(code %in% c(from, into), new_name, code)) |>
+    dplyr::distinct()
+
+  keep_code(new_name); merge_from(NULL); merge_to(NULL)
+  removeNotification("merge_msg"); removeModal()
+  showNotification(paste0("'", from, "' and '", into, "' merged into '", new_name, "'."))
+})
+
+
+# ---- RENAME ------------------------------------------------------------------
+observeEvent(input$t_rename, {
+  code <- selected_or_warn(); req(code)
+  showModal(modalDialog(
+    title = "Rename code",
+    textInput("rename_to", NULL, value = code),             # current name shown for editing
+    footer = tagList(modalButton("Cancel"),
+                     actionButton("confirm_rename", "Rename", class = "btn-primary")),
+    easyClose = TRUE
+  ))
+})
+
+observeEvent(input$confirm_rename, {
+  old      <- selected_code(); req(old)
+  new_name <- trimws(input$rename_to)
+
+  if (!nzchar(new_name)) {
+    showNotification("The code name can't be empty.", type = "warning"); return()
+  }
+  if (identical(new_name, old)) { removeModal(); return() }       # nothing changed
+
+  others <- setdiff(unique(store$codes$code), old)
+  if (tolower(new_name) %in% tolower(others)) {
+    showNotification(paste0("A code called '", new_name, "' already exists. Use Merge to combine them."),
+                     type = "error"); return()
+  }
+
+  store$codes       <- dplyr::mutate(store$codes,       code = dplyr::if_else(code == old, new_name, code))
+  store$theme_codes <- dplyr::mutate(store$theme_codes, code = dplyr::if_else(code == old, new_name, code))
+  keep_code(new_name)
+  removeModal()
+  showNotification(paste0("Renamed '", old, "' to '", new_name, "'."))
+})
+  
+
+#_____________________________ Droparrow 4: THEME HIERARCHY
+ 
+# helpers on the themes table (theme_id, theme, parent_id): one parent per theme, up to 3 levels
+th_depth <- function(th, id) {                       # top level = 1
+  d <- 1L; p <- th$parent_id[th$theme_id == id]
+  while (length(p) == 1 && !is.na(p)) { d <- d + 1L; p <- th$parent_id[th$theme_id == p] }
+  d
+}
+th_descendants <- function(th, id) {
+  out <- integer(); frontier <- id
+  repeat {
+    kids <- th$theme_id[!is.na(th$parent_id) & th$parent_id %in% frontier]
+    if (length(kids) == 0) break
+    out <- c(out, kids); frontier <- kids
+  }
+  out
+}
+th_height <- function(th, id) {                      # levels below this theme (0 = no sub-themes)
+  h <- 0L; frontier <- id
+  repeat {
+    kids <- th$theme_id[!is.na(th$parent_id) & th$parent_id %in% frontier]
+    if (length(kids) == 0) break
+    h <- h + 1L; frontier <- kids
+  }
+  h
+}
+th_valid_parents <- function(th, id) {               # where this theme may move to
+  bad <- c(id, th_descendants(th, id))
+  cand <- th$theme_id[!th$theme_id %in% bad]
+  cand[vapply(cand, function(p) th_depth(th, p) + 1L + th_height(th, id) <= 3L, logical(1))]
+}
+th_path <- function(th, id) {                        # "Barriers > Trust"
+  nm <- character()
+  while (length(id) == 1 && !is.na(id)) {
+    nm <- c(th$theme[th$theme_id == id], nm); id <- th$parent_id[th$theme_id == id]
+  }
+  paste(nm, collapse = " > ")
+}
+ 
+sel_theme  <- reactiveVal(NULL)                      # theme_id being edited
+th_open    <- reactiveVal(character())               # themes whose code list is shown
+ 
+# one table line per theme (depth-first), plus a light list of its codes when its arrow is open
+theme_rows <- reactive({
+  th   <- store$themes
+  link <- store$theme_codes
+  walk <- function(parent, depth) {
+    kids <- th[if (is.na(parent)) is.na(th$parent_id) else (!is.na(th$parent_id) & th$parent_id == parent), ]
+    kids <- kids[order(tolower(kids$theme)), ]
+    purrr::map(seq_len(nrow(kids)), function(i) {
+      id    <- kids$theme_id[i]
+      codes <- sort(link$code[link$theme_id == id])
+      head  <- tibble::tibble(kind = "theme", id = id, name = kids$theme[i], depth = depth, n = length(codes))
+      body  <- if (as.character(id) %in% th_open() && length(codes) > 0)
+                 tibble::tibble(kind = "code", id = NA_integer_, name = codes, depth = depth, n = NA_integer_)
+      dplyr::bind_rows(head, body, dplyr::bind_rows(walk(id, depth + 1L)))
+    })
+  }
+  dplyr::bind_rows(walk(NA_integer_, 1L))
+})
+ 
+output$theme_tree <- DT::renderDT({
+  d    <- theme_rows()
+  k    <- isolate(sel_theme())
+  keep <- which(d$kind == "theme" & d$id %in% k)[1]
+  esc  <- function(x) htmltools::htmlEscape(x, attribute = TRUE)
+  sp   <- function(n) paste0("<span style='display:inline-block; width:", n, "em;'></span>")
+  name_html <- vapply(seq_len(nrow(d)), function(i) {
+    if (d$kind[i] == "theme") {
+      arrow <- if (d$n[i] > 0)
+        paste0("<span class='th-arrow' data-id='", d$id[i], "' style='cursor:pointer; display:inline-block; width:1.3em;'>",
+               ifelse(as.character(d$id[i]) %in% th_open(), "▾", "▸"), "</span>")
+      else sp(1.3)
+      paste0("<span style='white-space:nowrap;'>", sp(1.8 * (d$depth[i] - 1)), arrow, "<strong>", esc(d$name[i]), "</strong></span>")
+    } else {
+      paste0("<span style='white-space:nowrap;'>", sp(1.8 * d$depth[i] - 0.5), esc(d$name[i]), "</span>")
+    }
+  }, character(1))
+  tibble::tibble(
+    Theme = name_html,
+    Codes = ifelse(d$kind == "theme", as.character(d$n), ""),
+    Level = ifelse(d$kind == "theme", "Theme", "Code")
+  ) |>
+    DT::datatable(
+      rownames = FALSE, escape = FALSE,
+      selection = list(mode = "single", selected = if (is.na(keep)) NULL else keep),
+      options = list(
+        paging = FALSE, searching = FALSE, ordering = FALSE, scrollY = "40vh", scrollCollapse = TRUE,
+        columnDefs = list(list(className = "dt-right", targets = 1)),
+        rowCallback = DT::JS("function(row, data) {
+          if (data[2] === 'Theme') { $('td', row).css('color', '#49ac57'); }
+          else { $('td', row).css({'opacity': '0.7', 'font-size': '0.9em'}); } }")
+      )
+    )
+})
+ 
+observeEvent(input$theme_tree_rows_selected, {       # clicking a theme row selects it (code rows do nothing)
+  d <- theme_rows(); i <- input$theme_tree_rows_selected
+  if (length(i) == 1 && i <= nrow(d) && d$kind[i] == "theme") sel_theme(d$id[i])
+})
+observeEvent(input$toggle_th, {                      # arrow: show / hide a theme's codes
+  cur <- th_open(); x <- input$toggle_th
+  th_open(if (x %in% cur) setdiff(cur, x) else c(cur, x))
+})
+ 
+# the edit form follows the selected theme
+observeEvent(sel_theme(), {
+  id <- sel_theme(); req(id)
+  updateTextInput(session, "th_name", value = store$themes$theme[store$themes$theme_id == id])
+})
+observe({
+  th <- store$themes; id <- sel_theme()
+  if (is.null(id) || !id %in% th$theme_id) {
+    updateSelectInput(session, "th_parent", choices = c("(top level)" = "0"), selected = "0"); return()
+  }
+  ok  <- th_valid_parents(th, id)
+  cur <- th$parent_id[th$theme_id == id]
+  updateSelectInput(session, "th_parent",
+    choices  = c("(top level)" = "0", stats::setNames(as.character(ok), vapply(ok, function(p) th_path(th, p), character(1)))),
+    selected = if (is.na(cur)) "0" else as.character(cur))
+})
+ 
+th_name_ok <- function(nm, except = NULL) {          # non-empty and not already used (any capitalisation)
+  if (!nzchar(nm)) { showNotification("Type a theme name first.", type = "warning"); return(FALSE) }
+  used <- tolower(store$themes$theme[!store$themes$theme_id %in% except])
+  if (tolower(nm) %in% used) { showNotification(paste0("A theme called '", nm, "' already exists."), type = "warning"); return(FALSE) }
+  TRUE
+}
+ 
+observeEvent(input$th_new, {
+  nm <- trimws(input$th_name); if (!th_name_ok(nm)) return()
+  id <- max(c(0L, store$themes$theme_id)) + 1L
+  store$themes <- dplyr::bind_rows(store$themes,
+    tibble::tibble(theme_id = id, theme = nm, parent_id = NA_integer_, created = as.character(Sys.time())))
+  sel_theme(id)
+  showNotification(paste0("Theme '", nm, "' created at top level."), duration = 3)
+})
+ 
+observeEvent(input$th_rename, {
+  id <- sel_theme()
+  if (is.null(id)) { showNotification("Click a theme row first.", type = "warning"); return() }
+  nm <- trimws(input$th_name); if (!th_name_ok(nm, except = id)) return()
+  store$themes$theme[store$themes$theme_id == id] <- nm
+  showNotification(paste0("Renamed to '", nm, "'."), duration = 3)
+})
+ 
+observeEvent(input$th_move, {
+  id <- sel_theme()
+  if (is.null(id)) { showNotification("Click a theme row first.", type = "warning"); return() }
+  new_parent <- as.integer(input$th_parent)
+  if (!is.na(new_parent) && new_parent == 0L) new_parent <- NA_integer_
+  if (!is.na(new_parent) && !new_parent %in% th_valid_parents(store$themes, id)) {
+    showNotification("That move would create a loop or go deeper than 3 levels.", type = "warning"); return()
+  }
+  store$themes$parent_id[store$themes$theme_id == id] <- new_parent
+  showNotification("Theme moved.", duration = 3)
+})
+ 
+observeEvent(input$th_delete, {
+  id <- sel_theme()
+  if (is.null(id)) { showNotification("Click a theme row first.", type = "warning"); return() }
+  th <- store$themes
+  n_sub   <- sum(!is.na(th$parent_id) & th$parent_id == id)
+  n_codes <- sum(store$theme_codes$theme_id == id)
+  showModal(modalDialog(
+    title = paste0("Delete theme '", th$theme[th$theme_id == id], "'?"),
+    p("Its ", strong(n_sub), " sub-theme(s) move up one level. Its ", strong(n_codes),
+      " code(s) and all their quotes are kept; they just leave this theme."),
+    p(strong("This cannot be undone.")),
+    footer = tagList(modalButton("Cancel"),
+                     actionButton("confirm_th_delete", "Delete theme", class = "btn-danger")),
+    easyClose = TRUE))
+})
+observeEvent(input$confirm_th_delete, {
+  id <- sel_theme(); req(id)
+  th <- store$themes
+  up <- th$parent_id[th$theme_id == id]
+  th$parent_id[!is.na(th$parent_id) & th$parent_id == id] <- up        # children move up one level
+  store$themes      <- dplyr::filter(th, theme_id != id)
+  store$theme_codes <- dplyr::filter(store$theme_codes, theme_id != id)
+  sel_theme(NULL)
+  removeModal()
+  showNotification("Theme deleted.", duration = 3)
+})
+
+  
+  
+  # ---- DELETE the open code: all its quotes, comments and theme links ----
+observeEvent(input$t_delete, {
+  code <- selected_or_warn(); req(code)
+  n <- sum(store$codes$code == code)
+  showModal(modalDialog(
+    title = paste0("Delete code '", code, "'?"),
+    p("This deletes the code, all ", strong(n), " of its quoted segments, and their comments. ",
+      "It is also removed from any themes."),
+    p(strong("This cannot be undone.")),
+    footer = tagList(modalButton("Cancel"),
+                     actionButton("confirm_delete_code", "Delete code", class = "btn-danger")),
+    easyClose = TRUE))
+})
+observeEvent(input$confirm_delete_code, {
+  target <- selected_code(); req(target)
+  n <- sum(store$codes$code == target)
+  store$codes       <- dplyr::filter(store$codes, code != target)
+  store$theme_codes <- dplyr::filter(store$theme_codes, code != target)
+  keep_code(NULL)
+  removeModal()
+  showNotification(paste0("Code '", target, "' deleted (", n, " segment(s))."))
+})
+
+
+
+#_________________________________________ Saving project functionality
+
+
+# Observe the button to save
+observeEvent(input$load_project, {
+  proj <- readRDS(input$load_project$datapath)
+  if (!all(c("files", "codes") %in% names(proj))) {
+    showNotification("That doesn't look like a qcoder project file.", type = "error")
+    return()
+  }
+  store$files <- proj$files
+  store$codes <- proj$codes
+})
+
+# Save: the browser asks where to save (see JavaScript); R just hands over the project file
+observeEvent(input$save_request, {
+  tmp <- tempfile(fileext = ".rds")
+  saveRDS(list(version = 3, files = store$files, codes = store$codes,
+               themes = store$themes, theme_codes = store$theme_codes), tmp)
+  session$sendCustomMessage("save_data", list(
+    b64  = jsonlite::base64_enc(readBin(tmp, "raw", file.info(tmp)$size)),
+    name = paste0("qcoder_project_", format(Sys.time(), "%Y-%m-%d_%H%M"), ".rds")  ))
+  dirty_srv(FALSE)                                           # saved: no unsaved-changes warning
+  session$sendCustomMessage("dirty", list(on = FALSE))
+  unlink(tmp)
+})
+observeEvent(input$save_done, showNotification(paste("Project saved to", input$save_done)))
+
+#_____________________________ AUTOSAVE in the browser + UNSAVED-CHANGES warning
+ 
+project_snapshot <- reactive({
+  list(files = store$files, codes = store$codes, themes = store$themes, theme_codes = store$theme_codes)
+})
+ 
+# any change since the last Save project -> the browser warns before closing the tab
+# "dirty" = changes since the last Save project or file opening. The browser warns before closing the
+# tab, and we ask before opening a different project.
+dirty_srv       <- reactiveVal(FALSE)
+just_loaded     <- reactiveVal(FALSE)       # a project was just opened from a file: that is not a change
+pending_project <- reactiveVal(NULL)
+
+observeEvent(project_snapshot(), {
+  if (isTRUE(just_loaded())) { just_loaded(FALSE); dirty_srv(FALSE) } else dirty_srv(TRUE)
+  session$sendCustomMessage("dirty", list(on = dirty_srv()))
+}, ignoreInit = TRUE)
+
+# open a project file: replaces everything currently loaded
+load_project_file <- function(path) {
+  proj <- tryCatch(read_qcoder_project(path),
+    error = function(e) { showNotification(conditionMessage(e), type = "error"); NULL })
+  req(proj)
+  new <- list(files = proj$files, codes = proj$codes,
+              themes      = if (is.null(proj$themes))      empty_themes()      else proj$themes,
+              theme_codes = if (is.null(proj$theme_codes)) empty_theme_codes() else proj$theme_codes)
+  if (identical(new, project_snapshot())) {          # nothing will change, so nothing to flag
+    dirty_srv(FALSE); session$sendCustomMessage("dirty", list(on = FALSE)); return(invisible())
+  }
+  just_loaded(TRUE)
+  store$files <- new$files; store$codes <- new$codes
+  store$themes <- new$themes; store$theme_codes <- new$theme_codes
+  showNotification("Project opened", duration = 2, type = "message")
+}
+# OPEN PROJECT: sidebar folder icon -> native file picker -> this
+observeEvent(input$proj_file, {
+  path <- input$proj_file$datapath[1]
+  shinyjs::reset("proj_file")                        # so the same file can be picked again later
+  if (isTRUE(dirty_srv())) {
+    pending_project(path)
+    showModal(modalDialog(
+      title = "Open a different project?",
+      p("Your current project has changes you have not saved to a file. Opening this one replaces it."),
+      p(class = "text-muted small", "To keep them, click Cancel, then Save project, and open this file again."),
+      footer = tagList(modalButton("Cancel"),
+                       actionButton("confirm_open_project", "Open anyway", class = "btn-danger")),
+      easyClose = TRUE))
+    return()
+  }
+  load_project_file(path)
+})
+# LOAD PROJECT FILE
+observeEvent(input$confirm_open_project, {
+  removeModal()
+  path <- pending_project(); req(path)
+  pending_project(NULL)
+  load_project_file(path)
+})
+  
+# a few seconds after the last change, hand a snapshot to the browser to keep
+snapshot_slow <- shiny::debounce(project_snapshot, 3000)
+observeEvent(snapshot_slow(), {
+  snap <- snapshot_slow()
+  if (nrow(snap$files) == 0 && nrow(snap$codes) == 0) return()          # nothing worth keeping
+  tmp <- tempfile(fileext = ".rds"); on.exit(unlink(tmp))
+  saveRDS(c(list(version = 3), snap), tmp)
+  session$sendCustomMessage("autosave_put", list(
+    data    = jsonlite::base64_enc(readBin(tmp, "raw", file.info(tmp)$size)),
+    stamp   = format(Sys.time(), "%Y-%m-%d %H:%M"),
+    n_files = nrow(snap$files), n_codes = nrow(snap$codes)))
+}, ignoreInit = TRUE)
+ 
+observeEvent(input$autosave_fail, showNotification(
+  "Autosave could not be stored in this browser (storage full or blocked). Use Save project.",
+  type = "warning", duration = 8))
+ 
+# on opening the app: offer to restore the last autosave
+observeEvent(input$autosave_found, {
+  a <- input$autosave_found
+  showModal(modalDialog(
+    title = "Restore your last session?",
+    p("Found an autosave from ", strong(a$stamp), " (", a$n_files, " file(s), ", a$n_codes, " quoted segment(s))."),
+    p(class = "text-muted small",
+      "It is stored in this browser only. If you start fresh, it is kept until your next change replaces it."),
+    footer = tagList(modalButton("Start fresh"),
+                     actionButton("autosave_restore", "Restore", class = "btn-primary")),
+    easyClose = FALSE))
+})
+observeEvent(input$autosave_restore, {
+  removeModal()
+  session$sendCustomMessage("autosave_get", list())
+})
+observeEvent(input$autosave_data, {
+  tmp <- tempfile(fileext = ".rds"); on.exit(unlink(tmp))
+  writeBin(jsonlite::base64_dec(input$autosave_data$b64), tmp)
+  proj <- tryCatch(read_qcoder_project(tmp),
+    error = function(e) { showNotification(conditionMessage(e), type = "error"); NULL })
+  req(proj)
+  store$files       <- proj$files
+  store$codes       <- proj$codes
+  store$themes      <- if (is.null(proj$themes))      empty_themes()      else proj$themes
+  store$theme_codes <- if (is.null(proj$theme_codes)) empty_theme_codes() else proj$theme_codes
+  showNotification("Session restored.", duration = 3)
+})
+} # end of server

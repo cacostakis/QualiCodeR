@@ -1,0 +1,166 @@
+#_______________________________________________________________________-
+# UNIVERSAL VARIABLES / FUNCTIONS 
+
+# Uploading function
+upload_modal <- function(type, cols) {
+  body <- if (type == "csv_long") {
+    radioButtons("text_col", "Which column holds the text to code?",
+                 choices = cols, selected = character(0))
+  } else {
+    tagList(
+      radioButtons("case_col", "Which column identifies the case (interview)?",
+                   choices = cols, selected = character(0)),
+      checkboxGroupInput("text_cols", "Which columns hold the text to code?",
+                         choices = cols)
+    )
+  }
+  modalDialog(
+    title     = "Set up upload",
+    body,
+    footer    = tagList(modalButton("Cancel"),
+                        actionButton("confirm_upload", "Confirm")),
+    easyClose = FALSE
+  )
+}
+
+# Function to maintain single row
+doc_metadata <- function(df) {
+  df |>
+    dplyr::select(-dplyr::starts_with("qcoder_")) |>
+    dplyr::select(dplyr::where(\(x) dplyr::n_distinct(x, na.rm = TRUE) <= 1)) |>
+    dplyr::summarise(dplyr::across(dplyr::everything(), \(x) x[!is.na(x)][1]))
+}
+
+# Function to parse sentences
+break_sentences <- function(x) {
+  gsub("(?<=[.!?])\\s+(?=[A-Z\"(])", "\n", x, perl = TRUE)
+}
+
+# Function to create doc
+make_doc <- function(text, meta, file_name, source_file) {
+  doc <- tibble::tibble(
+    qcoder_file_name   = file_name,
+    qcoder_source_file = source_file,
+    qcoder_upload_date = Sys.Date(),
+    qcoder_text        = break_sentences(text)      
+  )
+  if (ncol(meta) > 0) doc <- dplyr::bind_cols(doc, meta)
+  doc
+}
+
+# Empty versions of the two theme tables (used at start-up and when opening older projects)
+empty_themes      <- function() tibble::tibble(theme_id = integer(), theme = character(),
+                                               parent_id = integer(), created = character())
+empty_theme_codes <- function() tibble::tibble(theme_id = integer(), code = character())
+
+#_____________ PREPARING FUNCTIONS
+prepare_csv_long <- function(path, file_name, text_col) {
+  raw <- readr::read_csv(path, show_col_types = FALSE)
+  txt <- as.character(raw[[text_col]])
+  txt <- txt[!is.na(txt) & trimws(txt) != ""]
+
+  make_doc(paste(txt, collapse = "\n"),
+           doc_metadata(dplyr::select(raw, -dplyr::all_of(text_col))),
+           file_name, file_name)
+}
+
+prepare_docx <- function(path, file_name) {
+  paras <- officer::read_docx(path) |>
+    officer::docx_summary() |>
+    dplyr::filter(content_type == "paragraph", !is.na(text), trimws(text) != "") |>
+    dplyr::pull(text)
+  make_doc(paste(paras, collapse = "\n"), tibble::tibble(), file_name, file_name)
+}
+
+prepare_csv_wide <- function(path, file_name, case_col, text_cols) {
+  raw       <- readr::read_csv(path, show_col_types = FALSE)
+  text_cols <- names(raw)[names(raw) %in% text_cols]      # reading order = file order
+  base      <- tools::file_path_sans_ext(file_name)
+  raw       <- dplyr::filter(raw, !is.na(.data[[case_col]]))
+  cases     <- split(raw, factor(raw[[case_col]], levels = unique(raw[[case_col]])))
+
+  docs <- purrr::imap(cases, \(piece, case_val) {
+    lines <- purrr::map(seq_len(nrow(piece)), \(i) {
+      ans  <- as.character(unlist(piece[i, text_cols], use.names = FALSE))
+      keep <- !is.na(ans) & trimws(ans) != ""
+      paste0(text_cols[keep], ": ", ans[keep])      # column name written into the text
+    }) |> unlist()
+    make_doc(paste(lines, collapse = "\n"),
+             doc_metadata(dplyr::select(piece, -dplyr::all_of(text_cols))),
+             paste0(base, "_", case_val), file_name)
+  })
+  dplyr::bind_rows(unname(docs)) |> dplyr::filter(qcoder_text != "")
+}
+
+#_____________ BUILDING FUNCTIONS
+build_csv_long <- function(files, chosen) {
+  purrr::map2(files$datapath, files$name, \(p, n) prepare_csv_long(p, n, chosen)) |>
+    dplyr::bind_rows()
+}
+build_docx <- function(files) {
+  purrr::map2(files$datapath, files$name, prepare_docx) |> dplyr::bind_rows()
+}
+build_csv_wide <- function(files, case_col, text_cols) {
+  prepare_csv_wide(files$datapath[1], files$name[1], case_col, text_cols)
+}
+
+#_____________ RDS Project Upload 
+read_qcoder_project <- function(path) {
+  proj <- readRDS(path)
+  if (!is.list(proj) || !all(c("files", "codes") %in% names(proj))) {
+    stop("That doesn't look like a qcoder project file.")
+  }
+  if (!"coder" %in% names(proj$codes))                      # older project files: no coder recorded
+    proj$codes$coder <- rep("", nrow(proj$codes))
+  proj
+}
+
+
+# Split a document into: up to n_words before | the quote | up to n_words after
+context_parts <- function(text, start, end, n_words = 100) {
+  before <- substr(text, 1, start - 1)
+  quote  <- substr(text, start, end)
+  after  <- substr(text, end + 1, nchar(text))
+
+  b <- gregexpr("\\S+", before)[[1]]                 # word positions
+  cut_before <- b[1] != -1 && length(b) > n_words
+  if (cut_before) before <- substr(before, b[length(b) - n_words + 1], nchar(before))
+
+  a <- gregexpr("\\S+", after)[[1]]
+  cut_after <- a[1] != -1 && length(a) > n_words
+  if (cut_after) after <- substr(after, 1, a[n_words] + attr(a, "match.length")[n_words] - 1)
+
+  list(before = before, quote = quote, after = after,
+       cut_before = cut_before, cut_after = cut_after)
+}
+
+
+# Combine overlapping quotes of one code (used after a merge so a code never has overlapping quotes)
+merge_overlaps <- function(codes, files, code_name) {
+  hit   <- codes$code == code_name
+  fixed <- codes[hit, ] |>
+    dplyr::arrange(qcoder_file_name, char_start) |>
+    dplyr::group_by(qcoder_file_name) |>
+    dplyr::mutate(grp = cumsum(char_start > dplyr::lag(cummax(char_end), default = 0L))) |>
+    dplyr::group_by(qcoder_file_name, grp) |>
+    dplyr::summarise(
+      segment_id = min(segment_id),
+      char_start = min(char_start),
+      char_end   = max(char_end),
+      code       = dplyr::first(code),
+      comment    = paste(unique(comment[!is.na(comment) & comment != ""]), collapse = "\n"),
+      created    = min(created),
+      coder      = dplyr::first(coder),
+      .groups    = "drop"
+    )
+  texts <- files$qcoder_text[match(fixed$qcoder_file_name, files$qcoder_file_name)]
+  fixed$quote <- substr(texts, fixed$char_start, fixed$char_end)
+  dplyr::bind_rows(codes[!hit, ], dplyr::select(fixed, -grp)) |>
+    dplyr::arrange(segment_id)
+}
+
+
+# Narrow nav bar strip
+nav_btn <- function(id, icon_name, tip) {
+  actionButton(id, NULL, icon = icon(icon_name), title = tip, class = "qc-nav btn-outline-secondary")
+}
