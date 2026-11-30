@@ -18,7 +18,9 @@ app_ui <- function() {
       :root { --qcoder-hl-rgb: 73, 172, 87; --qcoder-hl-alpha: 0.28; }
       ::highlight(qcoder-held) { background-color: rgba(132, 208, 212, 0.40); }
           ")),
-    tags$head(tags$script(src = "qcoder-assets/qcoder.js")),  # add CSS selection_js code chunk (created before UI)
+    # the "?v=" part changes whenever qcoder.js is edited, so the browser never keeps using an old copy
+    tags$head(tags$script(src = paste0("qcoder-assets/qcoder.js?v=", as.integer(
+      file.mtime(system.file("www", "qcoder.js", package = "QualiCodeR")))))),
   ),
 
     # ________________________________________________
@@ -28,7 +30,7 @@ app_ui <- function() {
       nav_btn("go_upload",   "upload",      "1. Upload data"),
       nav_btn("go_step2",    "highlighter", "2. Code text"),
       nav_btn("go_codebook", "book",        "3. Codebook"),
-      nav_btn("go_themes",   "sitemap",     "4. Theme hierarchy"),
+      nav_btn("go_ai",       "robot",       "4. AI open coding"),
       hr(),
       div(style = "display: none;", fileInput("proj_file", NULL, accept = ".rds")),   # hidden picker
       actionButton("open_project", NULL, icon = icon("folder-open"), title = "Open project (.rds)",
@@ -59,7 +61,8 @@ app_ui <- function() {
         selected = "docx"
         ),
       uiOutput("file_ui"),   # fileInput is rebuilt when the radio button changes
-      actionButton("upload_btn", "Upload")
+      actionButton("upload_btn", "Upload"),
+      questions_ui()                           # interview questionnaires (R/questions.R)
     ),
      
   # NAV-BAR PAGE 1:  DOCUMENT VIEWER
@@ -72,13 +75,25 @@ app_ui <- function() {
         sidebar = sidebar(
           position = "right",
           width    = 300,
-          title    = "Codes",
+          title    = "Selected text",
+
+          textOutput("sel_preview"),             # what is selected: used by both parts below
+
+          # Two fold-outs, only ONE open at a time. Coding is open at the start; to mark interview
+          # questions you open the first one (which closes coding).
+          accordion(
+            id = "code_side", multiple = FALSE, open = "Code the text",
+            accordion_panel(
+              "Interview questions", icon = icon("circle-question"),
+              questions_mark_ui()                  # mark interview questions in this document (R/questions.R)
+            ),
+            accordion_panel(
+              "Code the text", icon = icon("highlighter"),
 
           selectizeInput("coder", "Coder", choices = NULL, multiple = TRUE,
                options = list(create = TRUE, plugins = list("remove_button"),
                               placeholder = "Select or type your name")),
 
-          textOutput("sel_preview"),
           uiOutput("focus_panel"),
           textInput("new_code", "Type a code for the text"),
           selectInput("pick_code", "Or select from existing codes", choices = character(0),
@@ -88,7 +103,9 @@ app_ui <- function() {
             options = list(create = TRUE, plugins = list("remove_button"),
                           placeholder = "Choose or type a theme")),
           textAreaInput("comment", "Comment for code", rows = 3, resize = "vertical"),
-          actionButton("add_code", "Add code to selection", class = "btn-primary"),
+          actionButton("add_code", "Add code to selection", class = "btn-primary")
+            )   # end "Code the text"
+          )     # end the two fold-outs
         ),
           div(
             selectInput("active_file", NULL, choices = character(0), width = "100%"),  # pick the document here
@@ -112,56 +129,62 @@ app_ui <- function() {
                    box-shadow: 0 1.6rem 0 0 var(--bs-body-bg); }
         .sidebar:has(.qc-dock) > .sidebar-content { min-height: 100%; }
         .qc-sticky-head table.dataTable thead th { position: sticky; top: 0; z-index: 4; background: var(--bs-body-bg); }
+        #codebook_tbl table.dataTable tbody tr.selected > * { box-shadow: inset 0 0 0 9999px rgba(73, 172, 87, 0.22) !important; color: inherit !important; }
       ")),
+
       layout_sidebar(
         height  = "75vh",                      # how tall the whole panel is; adjust to taste
         sidebar = sidebar(
           position = "right",
           width    = 400,
+          resizable = TRUE,                      # drag its left edge to make the quotes wider or narrower
           title    = textOutput("quotes_header", inline = TRUE),
+          uiOutput("definition_box"),
           uiOutput("quote_list"),
           div(class = "qc-dock d-flex gap-1",
-            actionButton("q_context", "See case", icon = icon("book-open"), title = "See the quote in context"),
+            actionButton("q_accept",  NULL, icon = icon("check"),     title = "Accept the selected unreviewed quote(s)"),
+            actionButton("q_context", NULL, icon = icon("book-open"), title = "See the quote in context"),
             actionButton("q_comment", NULL, icon = icon("comment"),   title = "Add comment"),
             actionButton("q_coder", NULL, icon = icon("user"), title = "Change coder of the selected quote(s)"),
             actionButton("q_delete",  NULL, icon = icon("trash"),     title = "Delete selected quote(s)")
           )
         ),
+        # Filters: ONE bar. The "Filters" button opens and closes the boxes; the bar says which filters are on.
+        # The filters choose which QUOTES count. Leave a box empty to include everything.
+        div(class = "d-flex gap-2 align-items-center flex-wrap mb-1",
+            tags$button(type = "button", class = "btn btn-sm btn-outline-secondary", `data-bs-toggle` = "collapse",
+                        `data-bs-target` = "#cb_filters", icon("filter"), " Filters"),
+            uiOutput("cb_filter_note", inline = TRUE)),
+        div(id = "cb_filters", class = "collapse",
+          div(class = "d-flex gap-2 flex-wrap align-items-end border rounded px-2 pt-2 mb-2",
+            div(style = "flex: 1; min-width: 220px;",
+                selectizeInput("cb_coder", "Filter by coder", choices = NULL, multiple = TRUE, width = "100%",
+                               options = list(plugins = list("remove_button"), placeholder = "All coders"))),
+            div(style = "flex: 1; min-width: 220px;",
+                selectizeInput("cb_status", "Filter by status", multiple = TRUE, width = "100%",
+                               choices = c("Accepted" = "accepted", "Unreviewed" = "unreviewed"),
+                               options = list(plugins = list("remove_button"), placeholder = "Accepted and unreviewed"))),
+            div(style = "flex: 1; min-width: 220px;",
+                selectizeInput("cb_doc", "Filter by document", choices = NULL, multiple = TRUE, width = "100%",
+                               options = list(plugins = list("remove_button"), placeholder = "All documents"))),
+            div(style = "flex: 1; min-width: 220px;",
+                selectizeInput("cb_question", "Filter by interview question", choices = NULL, multiple = TRUE, width = "100%",
+                               options = list(plugins = list("remove_button"), placeholder = "All questions"))),
+            div(style = "flex: 1; min-width: 220px;",
+                textInput("cb_search", "Search codes and quotes", width = "100%", placeholder = "Type a word or phrase")),
+            div(style = "flex: 1; min-width: 220px;",
+                checkboxInput("cb_comment", "Only quotes with a comment", value = FALSE)))),
         div(class = "qc-sticky-head", DT::DTOutput("codebook_tbl")),
         div(class = "qc-dock d-flex gap-1 align-items-center flex-wrap",
-            actionButton("t_rename", NULL, icon = icon("pen"),         title = "Rename the selected code"),
-            actionButton("t_merge",  NULL, icon = icon("code-merge"),  title = "Merge the selected code into another code"),
-            actionButton("t_theme",  NULL, icon = icon("tags"),        title = "Modify themes of the selected code"),
-            actionButton("t_delete", NULL, icon = icon("trash"),       title = "Delete the selected code"))
+            actionButton("t_rename",   NULL, icon = icon("pen"),         title = "Rename the selected code or theme"),
+            actionButton("t_merge",    NULL, icon = icon("code-merge"),  title = "Merge the selected code or theme into another"),
+            actionButton("t_theme",    NULL, icon = icon("sitemap"),     title = "Move the selected code or theme under another theme"),
+            actionButton("t_addtheme", NULL, icon = icon("folder-plus"), title = "Add a theme"),
+            actionButton("t_delete",   NULL, icon = icon("trash"),       title = "Delete the selected code or theme"))
       ) # end layout sidebar
-      ), # end accordion_panel: Codebook
+), # end accordion_panel: Codebook
 
-  # NAV-BAR PAGE 1:  THEME HIERARCHY
-    nav_panel_hidden(
-      value = "themes_panel",
-      h4("4. Theme Hierarchy"),
-
-      tags$style(HTML(".card:has(#theme_tree), .card:has(#theme_tree) > .card-body { overflow: visible; }")),
-    layout_columns(
-        col_widths = c(7, 5),
-        card(
-          card_header("Themes"),
-          DT::DTOutput("theme_tree")
-        ),
-        card(
-          card_header("Edit theme"),
-          p(class = "text-muted small",
-            "Click a theme row to edit it. 'New theme' always creates a top-level theme. Up to 3 levels."),
-          textInput("th_name", "Theme name"),
-          selectInput("th_parent", "Move under", choices = c("(top level)" = "0")),
-          div(class = "d-flex gap-1 flex-wrap",
-            actionButton("th_new",    "New theme", icon = icon("plus")),
-            actionButton("th_rename", "Rename",    icon = icon("pen")),
-            actionButton("th_move",   "Move",      icon = icon("sitemap")),
-            actionButton("th_delete", "Delete",    icon = icon("trash")))
-        )
-      )
-    ) # end accordion_panel: Theme hierarchy
-    ) # end accordion layout
-) # end UI
-}
+      ai_page_ui()                            # 4. AI open coding page (R/ai_page.R)    ) # end accordion layout
+    ) # end UI
+  )
+} # end app_ui function

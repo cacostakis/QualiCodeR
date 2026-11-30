@@ -31,7 +31,12 @@ $(document).on('mouseup', function(e) {
 
   Shiny.setInputValue('sel', {start: before + 1, end: before + len}, {priority: 'event'});
 
-  $('#new_code').focus();    // OPTIONAL: jump to the code box after highlighting. Delete to keep Ctrl+C working.
+  // Jump to the code box after highlighting, so you can type a code straight away. NOT while the
+  // "Interview questions" part is open: jumping there would scroll the side bar back to the top.
+  var qm = document.getElementById('qm_script');
+  var fold = qm && qm.closest('.accordion-collapse');
+  var marking = fold && fold.classList.contains('show');
+  if (!marking) $('#new_code').focus();
 });
 
 $(document).on('keydown', '#new_code', function(e) {
@@ -54,6 +59,7 @@ Shiny.addCustomMessageHandler('clear_sel', function(x) {
 var qcoderSegs = [], qcoderNames = [];
 var QCODER_RGB = '73, 172, 87';   // IPA green
 var QCODER_ALPHA = 0.15;          // opacity of EACH code's highlight
+var QCODER_AI_RGB = '242, 101, 41';   // IPA red-orange: quotes coded by the AI that nobody has accepted yet
 
 function qcoderPaint() {
   qcoderIdx = null;
@@ -79,14 +85,36 @@ function qcoderPaint() {
     var name = 'qcoder-c' + s.id;
     CSS.highlights.set(name, new Highlight(r));
     qcoderNames.push(name);
-    css += '::highlight(' + name + '){background-color:rgba(' + rgb + ',' + alpha + ');}';
+    var col = (s.status && s.status !== 'accepted') ? QCODER_AI_RGB : rgb;   // unreviewed quotes: orange
+    css += '::highlight(' + name + '){background-color:rgba(' + col + ',' + alpha + ');}';
+  });
+  qcoderQs.forEach(function(q, i) {         // marked interview questions: violet and underlined
+    var a = Math.max(0, q.start - 1), b = Math.min(n, q.end);
+    if (b <= a) return;
+    var r = new Range(); r.setStart(node, idx[a]); r.setEnd(node, idx[b]);
+    var name = 'qcoder-q' + i;
+    CSS.highlights.set(name, new Highlight(r));
+    qcoderNames.push(name);
+    css += q.none                               // text marked "Not under any question": grey, dotted underline
+      ? '::highlight(' + name + '){background-color:rgba(160,160,160,0.28);text-decoration:underline dotted;}'
+      : '::highlight(' + name + '){background-color:rgba(' + QCODER_Q_RGB + ',0.35);text-decoration:underline;}';
   });
   st.textContent = css;
 }
 
+var qcoderQs = [];                          // marked interview questions in the open document
+var QCODER_Q_RGB = '150, 120, 255';         // violet
+Shiny.addCustomMessageHandler('paint_questions', function(x) {
+  qcoderQs = (x.start || []).map(function(s, i) { return {start: s, end: x.end[i], label: x.label[i], none: x.none ? x.none[i] : false}; });
+  qcoderPaint();
+});
+
 Shiny.addCustomMessageHandler('paint_codes', function(x) {
   qcoderSegs = (x.start || []).map(function(s, i) {
-    return {id: x.id[i], code: x.code[i], label: x.label ? x.label[i] : x.code[i], start: s, end: x.end[i]};  });
+    var st = x.status ? x.status[i] : 'accepted';
+    var lab = x.label ? x.label[i] : x.code[i];
+    if (st && st !== 'accepted') lab += ' [' + st + ']';          // the hover box says when a quote is unreviewed
+    return {id: x.id[i], code: x.code[i], label: lab, status: st, start: s, end: x.end[i]};  });
   qcoderPaint();
 });
 
@@ -104,7 +132,7 @@ var qcoderLastPos = null;
 $(document).on('mousemove', '#doc_view', function(e) {
   qcoderLastPos = null;
   var node = this.firstChild;
-  if (!node || node.nodeType !== 3 || !qcoderIdx || qcoderSegs.length === 0) { qcoderHideTip(); return; }
+  if (!node || node.nodeType !== 3 || !qcoderIdx || (qcoderSegs.length === 0 && qcoderQs.length === 0)) { qcoderHideTip(); return; }
 
   var off = null;   // caret position nearest the pointer (Chromium vs Firefox API)
   if (document.caretPositionFromPoint) {
@@ -131,6 +159,8 @@ $(document).on('mousemove', '#doc_view', function(e) {
   qcoderLastPos = pos;
   qcoderSegs.forEach(function(s) {
     if (s.start <= pos && pos <= s.end && names.indexOf(s.label) < 0) names.push(s.label);  });
+  qcoderQs.forEach(function(q) {
+    if (q.start <= pos && pos <= q.end && names.indexOf(q.label) < 0) names.push(q.label);  });
   if (names.length === 0) { qcoderHideTip(); return; }
 
   if (!qcoderTip) {

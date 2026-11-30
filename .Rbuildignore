@@ -3,3 +3,5 @@
 ^\.gitignore$
 ^.*\.Rproj$
 ^\.Rproj\.user$
+^\.claude$
+^sample_interviews$

@@ -14,7 +14,9 @@ Imports:
     bslib,
     DT,
     dplyr,
+    ellmer,
     htmltools,
+    httr2,
     jsonlite,
     officer,
     purrr,
@@ -23,6 +25,7 @@ Imports:
     shiny,
     shinyjs,
     stats,
+    stringr,
     tibble,
     utils
 Suggests:

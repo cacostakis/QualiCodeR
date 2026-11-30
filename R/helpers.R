@@ -50,7 +50,28 @@ make_doc <- function(text, meta, file_name, source_file) {
 
 # Empty versions of the two theme tables (used at start-up and when opening older projects)
 empty_themes      <- function() tibble::tibble(theme_id = integer(), theme = character(),
-                                               parent_id = integer(), created = character())
+                                               parent_id = integer(), created = character(),
+                                               definition = character())
+
+# Df for empty code definitions
+empty_code_defs   <- function() tibble::tibble(code = character(), definition = character())
+
+# AI open coding tables (empty until the AI page is used)
+empty_proposed <- function() tibble::tibble(          # AI-proposed quotes: same columns as the code table, plus these
+  segment_id = integer(), qcoder_file_name = character(), char_start = integer(), char_end = integer(),
+  quote = character(), code = character(), comment = character(), created = character(), coder = character(),
+  status = character(), theme_id = integer(), run_id = integer(), round = integer())
+empty_ai_feedback <- function() tibble::tibble(       # rejected AI pairs, fed back into the next prompt
+  feedback_id = integer(), run_id = integer(), theme_id = integer(), qcoder_file_name = character(),
+  quote = character(), code = character(), reason = character(), note = character(),
+  model = character(), created = character())
+empty_ai_runs <- function() tibble::tibble(           # one row per AI run, for reproducibility
+  run_id = integer(), created = character(), model = character(), theme_id = integer(),
+  theme_definition = character(), mode = character(),
+  n_proposed = integer(), n_kept = integer(), n_discarded = integer(),
+  qcoder_file_name = character())                     # filled for a full run: the document that was fully coded
+
+# Df for theme codes
 empty_theme_codes <- function() tibble::tibble(theme_id = integer(), code = character())
 
 #_____________ PREPARING FUNCTIONS
@@ -112,6 +133,20 @@ read_qcoder_project <- function(path) {
   }
   if (!"coder" %in% names(proj$codes))                      # older project files: no coder recorded
     proj$codes$coder <- rep("", nrow(proj$codes))
+
+  if (!is.null(proj$themes) && !"definition" %in% names(proj$themes))   # older files: no theme definitions
+    proj$themes$definition <- rep("", nrow(proj$themes))
+  
+  if (is.null(proj$code_defs)) proj$code_defs <- empty_code_defs()      # older files: no code definitions
+  if (!"status" %in% names(proj$codes))                     # older files: every quote was made by a person = accepted
+    proj$codes$status <- rep("accepted", nrow(proj$codes))
+  if (is.null(proj$proposed_codes)) proj$proposed_codes <- empty_proposed()     # older files: no AI tables
+  if (is.null(proj$ai_feedback))    proj$ai_feedback    <- empty_ai_feedback()
+  if (is.null(proj$ai_runs))        proj$ai_runs        <- empty_ai_runs()
+  proj$codes$status[proj$codes$status %in% "AI unreviewed"] <- "unreviewed"   # the status word was renamed
+  if (is.null(proj$questions)) proj$questions <- empty_questions()      # older files: no questionnaires
+  if (!"qcoder_file_name" %in% names(proj$ai_runs))         # older files: runs were not logged per document
+    proj$ai_runs$qcoder_file_name <- rep(NA_character_, nrow(proj$ai_runs))
   proj
 }
 
@@ -151,6 +186,7 @@ merge_overlaps <- function(codes, files, code_name) {
       comment    = paste(unique(comment[!is.na(comment) & comment != ""]), collapse = "\n"),
       created    = min(created),
       coder      = dplyr::first(coder),
+      status     = dplyr::if_else(any(status == "accepted"), "accepted", dplyr::first(status)),
       .groups    = "drop"
     )
   texts <- files$qcoder_text[match(fixed$qcoder_file_name, files$qcoder_file_name)]
@@ -164,3 +200,5 @@ merge_overlaps <- function(codes, files, code_name) {
 nav_btn <- function(id, icon_name, tip) {
   actionButton(id, NULL, icon = icon(icon_name), title = tip, class = "qc-nav btn-outline-secondary")
 }
+
+

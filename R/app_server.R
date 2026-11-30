@@ -1,7 +1,8 @@
 app_server <- function(input, output, session) {
 
 #_____________________________ PAGE SET UP:  Uploads, Doc Viewer, Codebook, Themes
-pages <- c(go_upload = "upload", go_step2 = "step2", go_codebook = "codebook", go_themes = "themes_panel")
+pages <- c(go_upload = "upload", go_step2 = "step2", go_codebook = "codebook", go_ai = "ai")
+  
 show_page <- function(btn) {
   nav_select("page", pages[[btn]])
   purrr::walk(names(pages), \(b) shinyjs::toggleClass(b, "active", condition = b == btn))
@@ -41,11 +42,19 @@ store <- reactiveValues(
     code             = character(),
     comment          = character(),
     created          = character(),
-    coder            = character()
+    coder            = character(),
+    status           = character(),
+    question         = character()                   # the interview question the quote falls under (kept in step by R/questions.R)
   ),
-  themes      = empty_themes(),
-  theme_codes = empty_theme_codes()
+  themes         = empty_themes(),
+  theme_codes    = empty_theme_codes(),
+  code_defs      = empty_code_defs(),
+  proposed_codes = empty_proposed(),
+  ai_feedback    = empty_ai_feedback(),
+  ai_runs        = empty_ai_runs(),
+  questions      = empty_questions()                 # interview questionnaires (R/questions.R)
 )
+
 
 pending <- reactiveVal(NULL)
 
@@ -315,7 +324,7 @@ observeEvent(input$coder, {
 }, ignoreNULL = FALSE)
 observe({
   nm <- sort(unique(c(store$codes$coder, coder_names())))
-  nm <- nm[!is.na(nm) & nzchar(nm)]
+  nm <- nm[!is.na(nm) & nzchar(nm) & !startsWith(nm, "AI: ")]         # AI labels are not people you can code as
   updateSelectizeInput(session, "coder", choices = nm, selected = isolate(coder_now()))
 })
   
@@ -351,8 +360,10 @@ apply_code <- function(code) {
     char_end         = as.integer(sel$end),
     quote            = substr(doc_text(), sel$start, sel$end),   # quote comes from the stored text
     code             = code,
-    comment          = trimws(input$comment),  
-    created          = as.character(Sys.time())
+    comment          = trimws(input$comment),
+    created          = as.character(Sys.time()),
+    coder            = coder_now(),
+    status           = "accepted"
   )
   store$codes <- dplyr::bind_rows(store$codes, new)
   add_code_to_themes(code, input$code_themes)
@@ -383,23 +394,30 @@ collapsed <- reactiveVal(character())            # themes whose codes are hidden
 # (most frequent first). For A-Z instead, add  |> dplyr::arrange(code)  after each  s |> dplyr::filter(...)
 display_tbl <- reactive({
   s    <- code_summary()
-  th   <- dplyr::arrange(store$themes, theme)
+  th   <- store$themes
   link <- store$theme_codes |>
-    dplyr::inner_join(store$themes, by = "theme_id") |>
+    dplyr::inner_join(th, by = "theme_id") |>
     dplyr::select(theme, code)
-  code_rows <- function(df, parent) {
+  code_rows <- function(df, parent, depth) {
     if (nrow(df) == 0) return(NULL)
-    tibble::tibble(kind = "code", name = df$code, parent = parent,
-                   n_codes = df$n_codes, n_cases = df$n_cases, themes = df$theme)
+    tibble::tibble(kind = "code", name = df$code, parent = parent, depth = depth,
+                   n_codes = df$n_codes, n_cases = df$n_cases, themes = df$theme, coders = df$coders, statuses = df$statuses)
   }
-  grouped <- purrr::map(th$theme, function(t) {
-    kids <- dplyr::filter(s, code %in% link$code[link$theme == t])
-    head <- tibble::tibble(kind = "theme", name = t, parent = NA_character_,
-                           n_codes = NA_integer_, n_cases = NA_integer_, themes = "")
-    dplyr::bind_rows(head, if (t %in% collapsed()) NULL else code_rows(kids, t))
-  })
-  loose <- code_rows(dplyr::filter(s, !code %in% link$code), NA_character_)
-  dplyr::bind_rows(grouped, loose)
+  # one theme and everything under it: its sub-themes first (A-Z), then its own codes
+  walk <- function(parent_id, depth) {
+    kids <- th[if (is.na(parent_id)) is.na(th$parent_id) else (!is.na(th$parent_id) & th$parent_id == parent_id), ]
+    kids <- kids[order(tolower(kids$theme)), ]
+    purrr::map(seq_len(nrow(kids)), function(i) {
+      id   <- kids$theme_id[i]; t <- kids$theme[i]
+      head <- tibble::tibble(kind = "theme", name = t, parent = NA_character_, depth = depth,
+                             n_codes = NA_integer_, n_cases = NA_integer_, themes = "")
+      if (t %in% collapsed()) return(head)                    # folded: hide everything underneath
+      mine <- dplyr::filter(s, code %in% link$code[link$theme == t])
+      dplyr::bind_rows(head, dplyr::bind_rows(walk(id, depth + 1L)), code_rows(mine, t, depth + 1L))
+    })
+  }
+  loose <- code_rows(dplyr::filter(s, !code %in% link$code), NA_character_, 1L)
+  dplyr::bind_rows(dplyr::bind_rows(walk(NA_integer_, 1L)), loose)
 })
  
 # The code in table row i (NULL for a theme row)
@@ -433,18 +451,24 @@ output$codebook_tbl <- DT::renderDT({
   kt   <- isolate(keep_theme())
   if (is.na(keep)) keep <- which(d$kind == "theme" & d$name == if (is.null(kt)) "" else kt)[1]   # or the open theme
   esc  <- function(x) htmltools::htmlEscape(x, attribute = TRUE)
+  pad <- paste0("<span style='display:inline-block; width:", 1.8 * (d$depth - 1), "em;'></span>")   # indent by level
+  
   name_html <- dplyr::case_when(
     d$kind == "theme" ~ paste0(
-      "<span style='white-space:nowrap;'><span class='qc-arrow' data-theme='", esc(d$name), "' style='cursor:pointer; display:inline-block; width:1.3em;'>",
+      "<span style='white-space:nowrap;'>", pad, "<span class='qc-arrow' data-theme='", esc(d$name), "' style='cursor:pointer; display:inline-block; width:1.3em;'>",
       ifelse(d$name %in% collapsed(), "\u25b8", "\u25be"), "</span><strong>", esc(d$name), "</strong></span>"),
-    !is.na(d$parent) ~ paste0("<span style='white-space:nowrap;'><span style='display:inline-block; width:1.8em;'></span>", esc(d$name),
-      " <span style='opacity:0.6;'>(", esc(d$parent), ")</span></span>"),    TRUE ~ esc(d$name))
+    !is.na(d$parent) ~ paste0("<span style='white-space:nowrap;'>", pad, esc(d$name),
+      " <span style='opacity:0.6;'>(", esc(d$parent), ")</span></span>"),
+    TRUE ~ esc(d$name))
+  
   tibble::tibble(
     `Code name`         = name_html,
     `Code frequency`    = ifelse(d$kind == "theme", "", as.character(d$n_codes)),
     `Frequency by case` = ifelse(d$kind == "theme", "", as.character(d$n_cases)),
     Level               = ifelse(d$kind == "theme", "Theme", "Code"),
-    Theme               = esc(d$themes)
+    Theme               = esc(d$themes),
+    Coder               = esc(dplyr::coalesce(d$coders, "")),
+    Status              = esc(dplyr::coalesce(d$statuses, ""))
   ) |>
     DT::datatable(
       rownames  = FALSE, escape = FALSE,
@@ -473,13 +497,14 @@ selected_theme <- reactive({
 # (including codes in themes nested under it)
 quote_segs <- reactive({
   sel_code <- selected_code()
-  if (!is.null(sel_code)) return(dplyr::filter(store$codes, code == sel_code))
+  if (!is.null(sel_code)) return(dplyr::filter(codes_shown(), code == sel_code) |>
+                                   dplyr::arrange(qcoder_file_name, char_start))      # by document, then in reading order
   th_name <- selected_theme(); if (is.null(th_name)) return(NULL)
   th  <- store$themes
   id  <- th$theme_id[th$theme == th_name][1]
   ids <- c(id, th_descendants(th, id))
   codes_in <- store$theme_codes$code[store$theme_codes$theme_id %in% ids]
-  dplyr::filter(store$codes, code %in% codes_in) |>
+  dplyr::filter(codes_shown(), code %in% codes_in) |>
     dplyr::arrange(code, qcoder_file_name, char_start)
 })
 
@@ -505,6 +530,7 @@ observe({
     id    = as.list(segs$segment_id),
    code  = as.list(segs$code),
    label = as.list(unname(code_labels()[segs$code])),
+   status = as.list(segs$status),                      # "accepted" or "unreviewed" (painted in another colour)
    start = as.list(segs$char_start),
    end   = as.list(segs$char_end)
   ))
@@ -513,6 +539,70 @@ observe({
 
 #_____________________________ Droparrow 3: CODE BOOK
 
+# ---- CODEBOOK FILTERS: which quotes the Codebook counts and lists. An empty filter box = everything ----
+coder_label <- function(x) as.character(ifelse(is.na(x) | x == "", "(no coder recorded)", x))   # as.character: works on an empty table too
+
+codes_shown <- reactive({
+  d <- store$codes
+  if (length(input$cb_status) > 0) d <- d[d$status %in% input$cb_status, ]
+  if (length(input$cb_coder)  > 0) d <- d[coder_label(d$coder) %in% input$cb_coder, ]
+  if (length(input$cb_doc)    > 0) d <- d[d$qcoder_file_name %in% input$cb_doc, ]
+  if (length(input$cb_question) > 0 && "question" %in% names(d)) d <- d[d$question %in% input$cb_question, ]
+  if (nzchar(cb_term())) {                           # the word or phrase is in the code name or in the quote (capitals ignored)
+    has <- function(x) stringr::str_detect(tolower(x), stringr::fixed(tolower(cb_term())))
+    d <- d[has(d$code) | has(d$quote), ]
+  }
+  if (isTRUE(input$cb_comment)) d <- d[!is.na(d$comment) & nzchar(trimws(d$comment)), ]
+  d
+})
+cb_term <- reactive(trimws(if (is.null(input$cb_search)) "" else input$cb_search))
+
+observe({                                            # the question choices: every question that has at least one quote
+  qs   <- sort(unique(store$codes$question))
+  keep <- isolate(input$cb_question)
+  updateSelectizeInput(session, "cb_question", choices = qs, selected = keep[keep %in% qs])
+})
+
+observe({                                            # the document choices follow the loaded files
+  keep <- isolate(input$cb_doc)
+  updateSelectizeInput(session, "cb_doc", choices = store$files$qcoder_file_name,
+                       selected = keep[keep %in% store$files$qcoder_file_name])
+})
+
+observe({                                            # the coder choices follow the code table: people first, then AI runs
+  who    <- sort(unique(coder_label(store$codes$coder)))
+  is_ai  <- startsWith(who, "AI: ")
+  groups <- list(People = as.list(who[!is_ai]), AI = as.list(who[is_ai]))
+  keep   <- isolate(input$cb_coder)
+  updateSelectizeInput(session, "cb_coder", choices = groups[lengths(groups) > 0], selected = keep[keep %in% who])
+})
+
+output$cb_filter_note <- renderUI({
+  # one line beside the Filters button: which filters are on, how many quotes are left, and a way to clear them
+  on <- c(
+    if (length(input$cb_coder)  > 0) paste0("Coder: ", paste(sub(" \\| .*$", "", input$cb_coder), collapse = ", ")),
+    if (length(input$cb_status) > 0) paste0("Status: ", paste(input$cb_status, collapse = ", ")),
+    if (length(input$cb_doc)    > 0) paste0("Document: ", if (length(input$cb_doc) > 2) paste(length(input$cb_doc), "chosen")
+                                                          else paste(input$cb_doc, collapse = ", ")),
+    if (length(input$cb_question) > 0) paste0("Question: ", if (length(input$cb_question) > 2) paste(length(input$cb_question), "chosen")
+                                                              else paste(input$cb_question, collapse = ", ")),
+    if (nzchar(cb_term()))           paste0("Search: \"", cb_term(), "\""),
+    if (isTRUE(input$cb_comment))    "With a comment")
+  if (length(on) == 0) return(span(class = "small text-muted", "No filter: all quotes are counted."))
+  span(class = "small", style = "color: #f26529;",
+       paste0(paste(on, collapse = "  |  "), "  -  showing ", nrow(codes_shown()), " of ", nrow(store$codes), " quotes. "),
+       actionLink("cb_clear", "Clear filters"))
+})
+
+observeEvent(input$cb_clear, {
+  updateSelectizeInput(session, "cb_coder",  selected = character(0))
+  updateSelectizeInput(session, "cb_status", selected = character(0))
+  updateSelectizeInput(session, "cb_doc",    selected = character(0))
+  updateSelectizeInput(session, "cb_question", selected = character(0))
+  updateTextInput(session, "cb_search", value = "")
+  updateCheckboxInput(session, "cb_comment", value = FALSE)
+})
+
 # One row per code: counts plus a list-column of every quote (tidyverse: group_by + summarise)
 code_summary <- reactive({
   theme_lookup <- store$theme_codes |>
@@ -520,10 +610,12 @@ code_summary <- reactive({
     dplyr::group_by(code) |>
     dplyr::summarise(theme = paste(sort(theme), collapse = ", "), .groups = "drop")
 
-  store$codes |>
+  codes_shown() |>
     dplyr::group_by(code) |>
     dplyr::summarise(
       n_codes = dplyr::n(),
+      coders   = paste(sort(unique(sub(" \\| .*$", "", coder_label(coder)))), collapse = ", "),   # who coded it ("AI: model" for AI runs)
+      statuses = { t <- table(status); paste0(names(t), " (", t, ")", collapse = ", ") },          # e.g. "accepted (3), unreviewed (5)"
       n_cases = dplyr::n_distinct(qcoder_file_name),
       quotes  = list(quote),
       .groups = "drop"
@@ -545,12 +637,62 @@ output$quotes_header <- renderText({
   else if (!is.null(th_name)) paste0("Quotes from theme '", th_name, "'")
   else "Quotes"})
 
+
 # Checkbox list: one entry per coded segment of the clicked code
+# ---- DEFINITIONS: shown above the quotes of the open code or theme ------------
+def_target <- reactive({
+  if (!is.null(selected_code())) list(kind = "code", name = selected_code())
+  else if (!is.null(selected_theme())) list(kind = "theme", name = selected_theme())
+})
+
+def_now <- function(t) {
+  x <- if (t$kind == "code") store$code_defs$definition[store$code_defs$code == t$name]
+       else store$themes$definition[store$themes$theme == t$name]
+  x <- x[!is.na(x)]
+  if (length(x) == 0) "" else x[1]
+}
+
+output$definition_box <- renderUI({
+  t <- def_target(); if (is.null(t)) return(NULL)
+  txt <- def_now(t)
+  div(class = "border rounded p-2 mb-2",
+    div(class = "d-flex justify-content-between align-items-center",
+      strong(class = "small text-muted", "Definition"),
+      actionButton("edit_def", NULL, icon = icon("pen"), title = "Edit definition", class = "btn-sm")),
+    if (nzchar(txt)) p(class = "mb-0", style = "white-space: pre-wrap;", txt)
+    else p(class = "mb-0 text-muted", "No definition yet."))
+})
+
+observeEvent(input$edit_def, {
+  t <- def_target(); req(t)
+  showModal(modalDialog(
+    title = paste0("Definition of ", t$kind, " '", t$name, "'"),
+    textAreaInput("def_text", NULL, value = def_now(t), rows = 6, width = "100%",
+                  placeholder = "Enter a working definition"),
+    footer = tagList(modalButton("Cancel"),
+                     actionButton("save_def", "Save", class = "btn-primary")),
+    easyClose = TRUE))
+})
+
+observeEvent(input$save_def, {
+  t <- def_target(); req(t)
+  txt <- trimws(input$def_text)
+  if (t$kind == "code") {
+    defs <- dplyr::filter(store$code_defs, code != t$name)
+    store$code_defs <- if (nzchar(txt)) dplyr::bind_rows(defs, tibble::tibble(code = t$name, definition = txt)) else defs
+  } else {
+    store$themes$definition[store$themes$theme == t$name] <- txt
+  }
+  removeModal()
+})
+
+
+# Checkbox list: one entry per coded segment of the open code or theme
 output$quote_list <- renderUI({
-    segs <- quote_segs()
+  segs <- quote_segs()
   if (is.null(segs)) return(p(class = "text-muted", "Click a code or theme to see its quoted segments."))
   if (nrow(segs) == 0) return(p(class = "text-muted", "No quotes yet."))
-  by_theme <- is.null(selected_code())                       # theme view mixes codes, so name each quote's code
+  by_theme <- is.null(selected_code())
   tagList(
     tags$style(HTML("
       .qcoder-quotes { font-size: 0.85rem; }
@@ -565,11 +707,18 @@ output$quote_list <- renderUI({
       class = "qcoder-quotes",
       checkboxGroupInput(
         "quote_ids", label = NULL, width = "100%",
-        choiceValues = segs$segment_id,                      # the id each action will use
+        choiceValues = segs$segment_id,
         choiceNames  = lapply(seq_len(nrow(segs)), \(i) tagList(
           span(class = "q-text", segs$quote[i]),
-          span(class = "q-file", if (by_theme) tagList(tags$strong(segs$code[i]), br()), segs$qcoder_file_name[i],              if (!is.na(segs$coder[i]) && nzchar(segs$coder[i]))
-                tagList(br(), span(class = "q-coder", icon("user"), " ", segs$coder[i])))
+          span(class = "q-file",
+               if (by_theme) tagList(tags$strong(segs$code[i]), br()),
+               segs$qcoder_file_name[i],
+               if ("question" %in% names(segs) && !is.na(segs$question[i]) && segs$question[i] != qs_none_label)
+                 paste0(" | ", sub("^.* Q", "Q", segs$question[i])),                # e.g. "teacher_1.docx | Q2"
+               if (!identical(segs$status[i], "accepted"))
+                 tagList(br(), span(style = "color: #f26529; font-weight: bold;", segs$status[i])),
+               if (!is.na(segs$coder[i]) && nzchar(segs$coder[i]))
+                 tagList(br(), span(class = "q-coder", icon("user"), " ", segs$coder[i])))
         ))
       )
     )
@@ -725,7 +874,8 @@ observeEvent(input$q_context, {
 # Acts on the code open in the table (the row you clicked)
 selected_or_warn <- function() {
   code <- selected_code()
-  if (is.null(code)) showNotification("Click a code in the table first.", type = "warning")
+  if (is.null(code) && is.null(selected_theme()))
+    showNotification("Click a code or theme in the table first.", type = "warning")
   code
 }
 
@@ -818,6 +968,13 @@ observeEvent(input$confirm_merge, {
     dplyr::mutate(code = dplyr::if_else(code %in% c(from, into), new_name, code)) |>
     dplyr::distinct()
 
+    defs   <- store$code_defs                               # keep one definition: the kept code's, else the other's
+  d_keep <- c(defs$definition[defs$code == into], defs$definition[defs$code == from])
+  d_keep <- d_keep[!is.na(d_keep) & nzchar(d_keep)]
+  store$code_defs <- dplyr::filter(defs, !code %in% c(from, into))
+  if (length(d_keep) > 0)
+    store$code_defs <- dplyr::bind_rows(store$code_defs, tibble::tibble(code = new_name, definition = d_keep[1]))
+
   keep_code(new_name); merge_from(NULL); merge_to(NULL)
   removeNotification("merge_msg"); removeModal()
   showNotification(paste0("'", from, "' and '", into, "' merged into '", new_name, "'."))
@@ -853,221 +1010,174 @@ observeEvent(input$confirm_rename, {
 
   store$codes       <- dplyr::mutate(store$codes,       code = dplyr::if_else(code == old, new_name, code))
   store$theme_codes <- dplyr::mutate(store$theme_codes, code = dplyr::if_else(code == old, new_name, code))
+  store$code_defs   <- dplyr::mutate(store$code_defs,   code = dplyr::if_else(code == old, new_name, code))
   keep_code(new_name)
   removeModal()
   showNotification(paste0("Renamed '", old, "' to '", new_name, "'."))
 })
   
 
-#_____________________________ Droparrow 4: THEME HIERARCHY
- 
-# helpers on the themes table (theme_id, theme, parent_id): one parent per theme, up to 3 levels
-th_depth <- function(th, id) {                       # top level = 1
-  d <- 1L; p <- th$parent_id[th$theme_id == id]
-  while (length(p) == 1 && !is.na(p)) { d <- d + 1L; p <- th$parent_id[th$theme_id == p] }
-  d
-}
-th_descendants <- function(th, id) {
-  out <- integer(); frontier <- id
-  repeat {
-    kids <- th$theme_id[!is.na(th$parent_id) & th$parent_id %in% frontier]
-    if (length(kids) == 0) break
-    out <- c(out, kids); frontier <- kids
-  }
-  out
-}
-th_height <- function(th, id) {                      # levels below this theme (0 = no sub-themes)
-  h <- 0L; frontier <- id
-  repeat {
-    kids <- th$theme_id[!is.na(th$parent_id) & th$parent_id %in% frontier]
-    if (length(kids) == 0) break
-    h <- h + 1L; frontier <- kids
-  }
-  h
-}
-th_valid_parents <- function(th, id) {               # where this theme may move to
-  bad <- c(id, th_descendants(th, id))
-  cand <- th$theme_id[!th$theme_id %in% bad]
-  cand[vapply(cand, function(p) th_depth(th, p) + 1L + th_height(th, id) <= 3L, logical(1))]
-}
-th_path <- function(th, id) {                        # "Barriers > Trust"
-  nm <- character()
-  while (length(id) == 1 && !is.na(id)) {
-    nm <- c(th$theme[th$theme_id == id], nm); id <- th$parent_id[th$theme_id == id]
-  }
-  paste(nm, collapse = " > ")
-}
- 
-sel_theme  <- reactiveVal(NULL)                      # theme_id being edited
-th_open    <- reactiveVal(character())               # themes whose code list is shown
- 
-# one table line per theme (depth-first), plus a light list of its codes when its arrow is open
-theme_rows <- reactive({
-  th   <- store$themes
-  link <- store$theme_codes
-  walk <- function(parent, depth) {
-    kids <- th[if (is.na(parent)) is.na(th$parent_id) else (!is.na(th$parent_id) & th$parent_id == parent), ]
-    kids <- kids[order(tolower(kids$theme)), ]
-    purrr::map(seq_len(nrow(kids)), function(i) {
-      id    <- kids$theme_id[i]
-      codes <- sort(link$code[link$theme_id == id])
-      head  <- tibble::tibble(kind = "theme", id = id, name = kids$theme[i], depth = depth, n = length(codes))
-      body  <- if (as.character(id) %in% th_open() && length(codes) > 0)
-                 tibble::tibble(kind = "code", id = NA_integer_, name = codes, depth = depth, n = NA_integer_)
-      dplyr::bind_rows(head, body, dplyr::bind_rows(walk(id, depth + 1L)))
-    })
-  }
-  dplyr::bind_rows(walk(NA_integer_, 1L))
-})
- 
-output$theme_tree <- DT::renderDT({
-  d    <- theme_rows()
-  k    <- isolate(sel_theme())
-  keep <- which(d$kind == "theme" & d$id %in% k)[1]
-  esc  <- function(x) htmltools::htmlEscape(x, attribute = TRUE)
-  sp   <- function(n) paste0("<span style='display:inline-block; width:", n, "em;'></span>")
-  name_html <- vapply(seq_len(nrow(d)), function(i) {
-    if (d$kind[i] == "theme") {
-      arrow <- if (d$n[i] > 0)
-        paste0("<span class='th-arrow' data-id='", d$id[i], "' style='cursor:pointer; display:inline-block; width:1.3em;'>",
-               ifelse(as.character(d$id[i]) %in% th_open(), "▾", "▸"), "</span>")
-      else sp(1.3)
-      paste0("<span style='white-space:nowrap;'>", sp(1.8 * (d$depth[i] - 1)), arrow, "<strong>", esc(d$name[i]), "</strong></span>")
-    } else {
-      paste0("<span style='white-space:nowrap;'>", sp(1.8 * d$depth[i] - 0.5), esc(d$name[i]), "</span>")
-    }
-  }, character(1))
-  tibble::tibble(
-    Theme = name_html,
-    Codes = ifelse(d$kind == "theme", as.character(d$n), ""),
-    Level = ifelse(d$kind == "theme", "Theme", "Code")
-  ) |>
-    DT::datatable(
-      rownames = FALSE, escape = FALSE,
-      selection = list(mode = "single", selected = if (is.na(keep)) NULL else keep),
-      options = list(
-        paging = FALSE, searching = FALSE, ordering = FALSE, scrollY = "40vh", scrollCollapse = TRUE,
-        columnDefs = list(list(className = "dt-right", targets = 1)),
-        rowCallback = DT::JS("function(row, data) {
-          if (data[2] === 'Theme') { $('td', row).css('color', '#49ac57'); }
-          else { $('td', row).css({'opacity': '0.7', 'font-size': '0.9em'}); } }")
-      )
-    )
-})
- 
-observeEvent(input$theme_tree_rows_selected, {       # clicking a theme row selects it (code rows do nothing)
-  d <- theme_rows(); i <- input$theme_tree_rows_selected
-  if (length(i) == 1 && i <= nrow(d) && d$kind[i] == "theme") sel_theme(d$id[i])
-})
-observeEvent(input$toggle_th, {                      # arrow: show / hide a theme's codes
-  cur <- th_open(); x <- input$toggle_th
-  th_open(if (x %in% cur) setdiff(cur, x) else c(cur, x))
-})
- 
-# the edit form follows the selected theme
-observeEvent(sel_theme(), {
-  id <- sel_theme(); req(id)
-  updateTextInput(session, "th_name", value = store$themes$theme[store$themes$theme_id == id])
-})
-observe({
-  th <- store$themes; id <- sel_theme()
-  if (is.null(id) || !id %in% th$theme_id) {
-    updateSelectInput(session, "th_parent", choices = c("(top level)" = "0"), selected = "0"); return()
-  }
-  ok  <- th_valid_parents(th, id)
-  cur <- th$parent_id[th$theme_id == id]
-  updateSelectInput(session, "th_parent",
-    choices  = c("(top level)" = "0", stats::setNames(as.character(ok), vapply(ok, function(p) th_path(th, p), character(1)))),
-    selected = if (is.na(cur)) "0" else as.character(cur))
-})
- 
-th_name_ok <- function(nm, except = NULL) {          # non-empty and not already used (any capitalisation)
-  if (!nzchar(nm)) { showNotification("Type a theme name first.", type = "warning"); return(FALSE) }
-  used <- tolower(store$themes$theme[!store$themes$theme_id %in% except])
-  if (tolower(nm) %in% used) { showNotification(paste0("A theme called '", nm, "' already exists."), type = "warning"); return(FALSE) }
-  TRUE
-}
- 
-observeEvent(input$th_new, {
-  nm <- trimws(input$th_name); if (!th_name_ok(nm)) return()
-  id <- max(c(0L, store$themes$theme_id)) + 1L
-  store$themes <- dplyr::bind_rows(store$themes,
-    tibble::tibble(theme_id = id, theme = nm, parent_id = NA_integer_, created = as.character(Sys.time())))
-  sel_theme(id)
-  showNotification(paste0("Theme '", nm, "' created at top level."), duration = 3)
-})
- 
-observeEvent(input$th_rename, {
-  id <- sel_theme()
-  if (is.null(id)) { showNotification("Click a theme row first.", type = "warning"); return() }
-  nm <- trimws(input$th_name); if (!th_name_ok(nm, except = id)) return()
-  store$themes$theme[store$themes$theme_id == id] <- nm
-  showNotification(paste0("Renamed to '", nm, "'."), duration = 3)
-})
- 
-observeEvent(input$th_move, {
-  id <- sel_theme()
-  if (is.null(id)) { showNotification("Click a theme row first.", type = "warning"); return() }
-  new_parent <- as.integer(input$th_parent)
-  if (!is.na(new_parent) && new_parent == 0L) new_parent <- NA_integer_
-  if (!is.na(new_parent) && !new_parent %in% th_valid_parents(store$themes, id)) {
-    showNotification("That move would create a loop or go deeper than 3 levels.", type = "warning"); return()
-  }
-  store$themes$parent_id[store$themes$theme_id == id] <- new_parent
-  showNotification("Theme moved.", duration = 3)
-})
- 
-observeEvent(input$th_delete, {
-  id <- sel_theme()
-  if (is.null(id)) { showNotification("Click a theme row first.", type = "warning"); return() }
+  #_____________________________ THEME ACTIONS IN THE CODEBOOK (same buttons as for codes)
+
+theme_id_of <- function(name) store$themes$theme_id[store$themes$theme == name][1]
+
+# "(top level)" plus the given themes, shown as paths such as "Emotion > Positive"
+parent_choices <- function(ids) {
   th <- store$themes
-  n_sub   <- sum(!is.na(th$parent_id) & th$parent_id == id)
-  n_codes <- sum(store$theme_codes$theme_id == id)
+  c("(top level)" = "0",
+    stats::setNames(as.character(ids), vapply(ids, function(p) th_path(th, p), character(1))))
+}
+
+# ---- ADD THEME ----
+observeEvent(input$t_addtheme, {
+  th    <- store$themes
+  ok    <- th$theme_id[vapply(th$theme_id, function(p) th_depth(th, p) < 3L, logical(1))]   # room for one more level
+  sel   <- selected_theme()
+  start <- if (!is.null(sel) && theme_id_of(sel) %in% ok) as.character(theme_id_of(sel)) else "0"
   showModal(modalDialog(
-    title = paste0("Delete theme '", th$theme[th$theme_id == id], "'?"),
-    p("Its ", strong(n_sub), " sub-theme(s) move up one level. Its ", strong(n_codes),
-      " code(s) and all their quotes are kept; they just leave this theme."),
-    p(strong("This cannot be undone.")),
-    footer = tagList(modalButton("Cancel"),
-                     actionButton("confirm_th_delete", "Delete theme", class = "btn-danger")),
+    title = "Add theme",
+    textInput("new_theme_name", "Theme name"),
+    selectInput("new_theme_parent", "Under", choices = parent_choices(ok), selected = start),
+    footer = tagList(modalButton("Cancel"), actionButton("confirm_addtheme", "Add", class = "btn-primary")),
     easyClose = TRUE))
 })
-observeEvent(input$confirm_th_delete, {
-  id <- sel_theme(); req(id)
+observeEvent(input$confirm_addtheme, {
+  nm <- trimws(input$new_theme_name); if (!th_name_ok(nm)) return()
+  parent <- as.integer(input$new_theme_parent); if (parent == 0L) parent <- NA_integer_
+  id <- max(c(0L, store$themes$theme_id)) + 1L
+  store$themes <- dplyr::bind_rows(store$themes,
+    tibble::tibble(theme_id = id, theme = nm, parent_id = parent,
+                   created = as.character(Sys.time()), definition = ""))
+  keep_code(NULL); keep_theme(nm)
+  removeModal()
+  showNotification(paste0("Theme '", nm, "' added."), duration = 3)
+})
+
+# ---- MOVE UNDER (a theme row; for a code row the existing themes box opens instead) ----
+observeEvent(input$t_theme, {
+  nm <- selected_theme(); req(nm, is.null(selected_code()))
+  th <- store$themes; id <- theme_id_of(nm)
+  cur <- th$parent_id[th$theme_id == id]
+  showModal(modalDialog(
+    title = paste0("Move '", nm, "' under"),
+    selectInput("move_theme_to", NULL, choices = parent_choices(th_valid_parents(th, id)),
+                selected = if (is.na(cur)) "0" else as.character(cur)),
+    p(class = "text-muted small", "Themes go up to 3 levels deep."),
+    footer = tagList(modalButton("Cancel"), actionButton("confirm_move_theme", "Move", class = "btn-primary")),
+    easyClose = TRUE))
+})
+observeEvent(input$confirm_move_theme, {
+  nm <- selected_theme(); req(nm); id <- theme_id_of(nm)
+  to <- as.integer(input$move_theme_to); if (to == 0L) to <- NA_integer_
+  if (!is.na(to) && !to %in% th_valid_parents(store$themes, id)) {
+    showNotification("That move would create a loop or go deeper than 3 levels.", type = "warning"); return()
+  }
+  store$themes$parent_id[store$themes$theme_id == id] <- to
+  removeModal()
+  showNotification("Theme moved.", duration = 3)
+})
+
+# ---- RENAME (a theme row) ----
+observeEvent(input$t_rename, {
+  nm <- selected_theme(); req(nm)
+  showModal(modalDialog(
+    title = "Rename theme",
+    textInput("rename_theme_to", NULL, value = nm),
+    footer = tagList(modalButton("Cancel"), actionButton("confirm_rename_theme", "Rename", class = "btn-primary")),
+    easyClose = TRUE))
+})
+observeEvent(input$confirm_rename_theme, {
+  old <- selected_theme(); req(old); id <- theme_id_of(old)
+  new_name <- trimws(input$rename_theme_to)
+  if (identical(new_name, old)) { removeModal(); return() }
+  if (!th_name_ok(new_name, except = id)) return()
+  store$themes$theme[store$themes$theme_id == id] <- new_name
+  collapsed(replace(collapsed(), collapsed() == old, new_name))      # keep its folded state
+  keep_theme(new_name)
+  removeModal()
+  showNotification(paste0("Renamed to '", new_name, "'."), duration = 3)
+})
+
+# ---- MERGE (a theme row): click Merge, then click the theme to merge INTO ----
+merge_theme_from <- reactiveVal(NULL)
+merge_theme_to   <- reactiveVal(NULL)
+
+observeEvent(input$t_merge, {
+  nm <- selected_theme(); req(nm)
+  merge_theme_from(nm)
+  showNotification(
+    ui = tagList(paste0("Merging theme '", nm, "'. Now click the theme to merge it into. "),
+                 actionLink("merge_theme_cancel", "Cancel")),
+    duration = NULL, id = "merge_msg", type = "message")
+})
+observeEvent(input$merge_theme_cancel, {
+  merge_theme_from(NULL)
+  removeNotification("merge_msg")
+})
+observeEvent(input$codebook_tbl_rows_selected, {                      # the second click (a theme row)
+  from <- merge_theme_from(); req(from)
+  into <- row_theme(input$codebook_tbl_rows_selected); req(into)
+  if (identical(into, from)) return()
+  th <- store$themes; fid <- theme_id_of(from); tid <- theme_id_of(into)
+  kids <- th$theme_id[!is.na(th$parent_id) & th$parent_id == fid]
+  if (tid %in% th_descendants(th, fid)) {
+    showNotification("A theme can't be merged into one of its own sub-themes.", type = "warning"); return()
+  }
+  if (any(vapply(kids, function(k) th_depth(th, tid) + 1L + th_height(th, k) > 3L, logical(1)))) {
+    showNotification("That merge would put sub-themes deeper than 3 levels.", type = "warning"); return()
+  }
+  merge_theme_to(into)
+  showModal(modalDialog(
+    title = "Merge themes",
+    p(paste0("Merge '", from, "' into '", into, "'? Its ", length(kids), " sub-theme(s) and ",
+             sum(store$theme_codes$theme_id == fid), " code(s) move under '", into, "', and '", from, "' is removed.")),
+    p(strong("This cannot be undone.")),
+    footer = tagList(modalButton("Cancel"), actionButton("confirm_merge_theme", "Merge", class = "btn-primary"))))
+})
+observeEvent(input$confirm_merge_theme, {
+  from <- merge_theme_from(); into <- merge_theme_to(); req(from, into)
+  th <- store$themes; fid <- theme_id_of(from); tid <- theme_id_of(into)
+  th$parent_id[!is.na(th$parent_id) & th$parent_id == fid] <- tid      # sub-themes move under the kept theme
+  d_keep <- c(th$definition[th$theme_id == tid], th$definition[th$theme_id == fid])
+  d_keep <- d_keep[!is.na(d_keep) & nzchar(d_keep)]                    # keep one definition: the kept theme's, else the other's
+  th$definition[th$theme_id == tid] <- if (length(d_keep) > 0) d_keep[1] else ""
+  store$themes      <- dplyr::filter(th, theme_id != fid)
+  store$theme_codes <- store$theme_codes |>
+    dplyr::mutate(theme_id = dplyr::if_else(theme_id == fid, tid, theme_id)) |>
+    dplyr::distinct()
+  keep_theme(into); merge_theme_from(NULL); merge_theme_to(NULL)
+  removeNotification("merge_msg"); removeModal()
+  showNotification(paste0("'", from, "' merged into '", into, "'."))
+})
+
+# ---- DELETE (a theme row): sub-themes move up one level; codes and quotes are kept ----
+observeEvent(input$t_delete, {
+  nm <- selected_theme(); req(nm)
+  th <- store$themes; id <- theme_id_of(nm)
+  up_id   <- th$parent_id[th$theme_id == id]
+  n_sub   <- sum(!is.na(th$parent_id) & th$parent_id == id)
+  n_codes <- sum(store$theme_codes$theme_id == id)
+  where   <- if (is.na(up_id)) "the top level" else paste0("'", th$theme[th$theme_id == up_id], "'")
+  showModal(modalDialog(
+    title = paste0("Delete theme '", nm, "'?"),
+    p("Its ", strong(n_sub), " sub-theme(s) will move up to ", where, ". Its ", strong(n_codes),
+      " code(s) and all their quotes are kept; they just leave this theme."),
+    p(strong("This cannot be undone.")),
+    footer = tagList(modalButton("Cancel"), actionButton("confirm_delete_theme", "Delete theme", class = "btn-danger")),
+    easyClose = TRUE))
+})
+observeEvent(input$confirm_delete_theme, {
+  nm <- selected_theme(); req(nm); id <- theme_id_of(nm)
   th <- store$themes
   up <- th$parent_id[th$theme_id == id]
-  th$parent_id[!is.na(th$parent_id) & th$parent_id == id] <- up        # children move up one level
+  th$parent_id[!is.na(th$parent_id) & th$parent_id == id] <- up
   store$themes      <- dplyr::filter(th, theme_id != id)
   store$theme_codes <- dplyr::filter(store$theme_codes, theme_id != id)
-  sel_theme(NULL)
+  keep_theme(NULL)
   removeModal()
   showNotification("Theme deleted.", duration = 3)
 })
-
   
-  
-  # ---- DELETE the open code: all its quotes, comments and theme links ----
-observeEvent(input$t_delete, {
-  code <- selected_or_warn(); req(code)
-  n <- sum(store$codes$code == code)
-  showModal(modalDialog(
-    title = paste0("Delete code '", code, "'?"),
-    p("This deletes the code, all ", strong(n), " of its quoted segments, and their comments. ",
-      "It is also removed from any themes."),
-    p(strong("This cannot be undone.")),
-    footer = tagList(modalButton("Cancel"),
-                     actionButton("confirm_delete_code", "Delete code", class = "btn-danger")),
-    easyClose = TRUE))
-})
-observeEvent(input$confirm_delete_code, {
-  target <- selected_code(); req(target)
-  n <- sum(store$codes$code == target)
-  store$codes       <- dplyr::filter(store$codes, code != target)
-  store$theme_codes <- dplyr::filter(store$theme_codes, code != target)
-  keep_code(NULL)
-  removeModal()
-  showNotification(paste0("Code '", target, "' deleted (", n, " segment(s))."))
-})
 
 
 
@@ -1088,8 +1198,9 @@ observeEvent(input$load_project, {
 # Save: the browser asks where to save (see JavaScript); R just hands over the project file
 observeEvent(input$save_request, {
   tmp <- tempfile(fileext = ".rds")
-  saveRDS(list(version = 3, files = store$files, codes = store$codes,
-               themes = store$themes, theme_codes = store$theme_codes), tmp)
+
+  saveRDS(c(list(version = 6), project_snapshot()), tmp)
+
   session$sendCustomMessage("save_data", list(
     b64  = jsonlite::base64_enc(readBin(tmp, "raw", file.info(tmp)$size)),
     name = paste0("qcoder_project_", format(Sys.time(), "%Y-%m-%d_%H%M"), ".rds")  ))
@@ -1101,8 +1212,10 @@ observeEvent(input$save_done, showNotification(paste("Project saved to", input$s
 
 #_____________________________ AUTOSAVE in the browser + UNSAVED-CHANGES warning
  
-project_snapshot <- reactive({
-  list(files = store$files, codes = store$codes, themes = store$themes, theme_codes = store$theme_codes)
+  project_snapshot <- reactive({
+  list(files = store$files, codes = store$codes, themes = store$themes, theme_codes = store$theme_codes,
+       code_defs = store$code_defs, proposed_codes = store$proposed_codes,
+       ai_feedback = store$ai_feedback, ai_runs = store$ai_runs, questions = store$questions)
 })
  
 # any change since the last Save project -> the browser warns before closing the tab
@@ -1124,13 +1237,19 @@ load_project_file <- function(path) {
   req(proj)
   new <- list(files = proj$files, codes = proj$codes,
               themes      = if (is.null(proj$themes))      empty_themes()      else proj$themes,
-              theme_codes = if (is.null(proj$theme_codes)) empty_theme_codes() else proj$theme_codes)
+              theme_codes = if (is.null(proj$theme_codes)) empty_theme_codes() else proj$theme_codes,
+              code_defs   = proj$code_defs,
+              proposed_codes = proj$proposed_codes, ai_feedback = proj$ai_feedback, ai_runs = proj$ai_runs,
+              questions = proj$questions)
+  
   if (identical(new, project_snapshot())) {          # nothing will change, so nothing to flag
     dirty_srv(FALSE); session$sendCustomMessage("dirty", list(on = FALSE)); return(invisible())
   }
   just_loaded(TRUE)
   store$files <- new$files; store$codes <- new$codes
-  store$themes <- new$themes; store$theme_codes <- new$theme_codes
+  store$themes <- new$themes; store$theme_codes <- new$theme_codes; store$code_defs <- new$code_defs
+  store$proposed_codes <- new$proposed_codes; store$ai_feedback <- new$ai_feedback; store$ai_runs <- new$ai_runs
+  store$questions <- new$questions
   showNotification("Project opened", duration = 2, type = "message")
 }
 # OPEN PROJECT: sidebar folder icon -> native file picker -> this
@@ -1158,13 +1277,17 @@ observeEvent(input$confirm_open_project, {
   load_project_file(path)
 })
   
+
+  
 # a few seconds after the last change, hand a snapshot to the browser to keep
 snapshot_slow <- shiny::debounce(project_snapshot, 3000)
 observeEvent(snapshot_slow(), {
   snap <- snapshot_slow()
   if (nrow(snap$files) == 0 && nrow(snap$codes) == 0) return()          # nothing worth keeping
   tmp <- tempfile(fileext = ".rds"); on.exit(unlink(tmp))
-  saveRDS(c(list(version = 3), snap), tmp)
+
+  saveRDS(c(list(version = 6), snap), tmp)
+  
   session$sendCustomMessage("autosave_put", list(
     data    = jsonlite::base64_enc(readBin(tmp, "raw", file.info(tmp)$size)),
     stamp   = format(Sys.time(), "%Y-%m-%d %H:%M"),
@@ -1201,6 +1324,15 @@ observeEvent(input$autosave_data, {
   store$codes       <- proj$codes
   store$themes      <- if (is.null(proj$themes))      empty_themes()      else proj$themes
   store$theme_codes <- if (is.null(proj$theme_codes)) empty_theme_codes() else proj$theme_codes
+  store$code_defs   <- proj$code_defs
+  store$proposed_codes <- proj$proposed_codes
+  store$ai_feedback    <- proj$ai_feedback
+  store$ai_runs        <- proj$ai_runs
+  store$questions      <- proj$questions
   showNotification("Session restored.", duration = 3)
 })
+  
+questions_server(input, output, session, store)    # interview questionnaires, on the Upload page (R/questions.R)
+ai_page_server(input, output, session, store)      # 4. AI open coding page (R/ai_page.R)
+
 } # end of server
