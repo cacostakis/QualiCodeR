@@ -27,6 +27,7 @@ Imports:
     stats,
     stringr,
     tibble,
-    utils
+    utils,
+    zip
 Suggests:
     pkgload

@@ -17,7 +17,21 @@ empty_questions <- function() list(
   script_questions = tibble::tibble(script_id = integer(), q_no = integer(), question = character()),
   doc_scripts      = tibble::tibble(qcoder_file_name = character(), script_id = integer()),
   marks            = tibble::tibble(qcoder_file_name = character(), script_id = integer(), q_no = integer(),
-                                    char_start = integer(), char_end = integer(), created = character()))
+                                    char_start = integer(), char_end = integer(), created = character()),
+  # AI question identification (R/ai_questions.R): suggestions waiting for you, and what was already searched
+  candidates       = tibble::tibble(cand_id = integer(), qcoder_file_name = character(), script_id = integer(), q_no = integer(),
+                                    char_start = integer(), char_end = integer(), quote = character(), rank = integer(),
+                                    model = character(), created = character()),
+  searched         = tibble::tibble(qcoder_file_name = character(), script_id = integer(), q_no = integer(),
+                                    n_found = integer(), created = character()))
+
+# A project saved before some of these tables existed: add the missing ones, empty.
+qs_fill <- function(questions) {
+  if (is.null(questions)) return(empty_questions())
+  blank <- empty_questions()
+  for (nm in setdiff(names(blank), names(questions))) questions[[nm]] <- blank[[nm]]
+  questions
+}
 
 # Turn pasted text into a clean list of questions: one per line, empty lines dropped.
 # A number typed in front ("1.", "2)", "Q3:", "4 -") is removed, because the app numbers the questions itself.
@@ -454,7 +468,7 @@ questions_server <- function(input, output, session, store) {
           if (rg$manual[i]) x_btn(0L, rg$mark_start[i])))
         again <- rg$q_no[i] %in% rg$q_no[seq_len(i - 1)]         # the same question carrying on after a carved-out part
         div(class = "small mb-1 d-flex justify-content-between gap-2",
-          span(tags$strong(style = "color: #b9a3ff;", paste0("Q", rg$q_no[i])), " ",
+          span(tags$strong(style = "color: var(--qcoder-q);", paste0("Q", rg$q_no[i])), " ",
                if (again) "(continued)" else stringr::str_trunc(q_text(id, rg$q_no[i]), 50),
                tags$span(class = "text-muted", paste0(" (", size, ")"))),
           if (!again) x_btn(rg$q_no[i], 0L))

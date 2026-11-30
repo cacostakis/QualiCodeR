@@ -251,10 +251,11 @@ qc_answer_schema <- function() list(
         code  = list(type = "string",  description = "Short descriptive code name, about 1 to 6 words"),
         quote = list(type = "string",  description = "Exact verbatim text copied from that chunk"))))))
 
-qc_ask_ollama <- function(system, user, model, base_url = "http://localhost:11434", num_ctx = qc_num_ctx(model, base_url)) {
+qc_ask_ollama <- function(system, user, model, base_url = "http://localhost:11434", num_ctx = qc_num_ctx(model, base_url),
+                          schema = qc_answer_schema()) {       # the shape the answer must have
   resp <- httr2::request(paste0(base_url, "/api/chat")) |>
     httr2::req_body_json(list(
-      model = model, stream = FALSE, format = qc_answer_schema(),
+      model = model, stream = FALSE, format = schema,
       options  = list(temperature = 0.3, num_ctx = num_ctx),
       messages = list(list(role = "system", content = system), list(role = "user", content = user)))) |>
     httr2::req_timeout(900) |>

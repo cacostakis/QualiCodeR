@@ -270,7 +270,7 @@ output$focus_panel <- renderUI({
         class = "badge me-1 mb-1", title = q,
         style = paste0("cursor: pointer; font-size: 0.85rem; ",
                        if (isTRUE(id == sid)) "background-color: #49ac57; color: #fff;"
-                       else "background-color: #c9c9c8; color: #2b2b34;"),
+                       else "background-color: var(--qcoder-badge-bg); color: var(--qcoder-badge-fg);"),
         onclick = sprintf("Shiny.setInputValue('hl_codesel', %d, {priority: 'event'})", id),
         unname(code_labels()[segs$code[i]]),
         tags$span(class = "ms-1", style = "font-weight: bold;", title = "Delete this code (its quote and comment)",
@@ -589,7 +589,7 @@ output$cb_filter_note <- renderUI({
     if (nzchar(cb_term()))           paste0("Search: \"", cb_term(), "\""),
     if (isTRUE(input$cb_comment))    "With a comment")
   if (length(on) == 0) return(span(class = "small text-muted", "No filter: all quotes are counted."))
-  span(class = "small", style = "color: #f26529;",
+  span(class = "small", style = "color: var(--qcoder-warn);",
        paste0(paste(on, collapse = "  |  "), "  -  showing ", nrow(codes_shown()), " of ", nrow(store$codes), " quotes. "),
        actionLink("cb_clear", "Clear filters"))
 })
@@ -716,7 +716,7 @@ output$quote_list <- renderUI({
                if ("question" %in% names(segs) && !is.na(segs$question[i]) && segs$question[i] != qs_none_label)
                  paste0(" | ", sub("^.* Q", "Q", segs$question[i])),                # e.g. "teacher_1.docx | Q2"
                if (!identical(segs$status[i], "accepted"))
-                 tagList(br(), span(style = "color: #f26529; font-weight: bold;", segs$status[i])),
+                 tagList(br(), span(style = "color: var(--qcoder-warn); font-weight: bold;", segs$status[i])),
                if (!is.na(segs$coder[i]) && nzchar(segs$coder[i]))
                  tagList(br(), span(class = "q-coder", icon("user"), " ", segs$coder[i])))
         ))
@@ -1195,20 +1195,32 @@ observeEvent(input$load_project, {
   store$codes <- proj$codes
 })
 
-# Save: the browser asks where to save (see JavaScript); R just hands over the project file
+# Save: the browser asks which FOLDER to save in (see JavaScript). R hands over the project file
+# (project.rds) plus readable .csv copies of every table (see R/export.R), and the same as one .zip
+# for browsers that cannot write into a folder.
 observeEvent(input$save_request, {
-  tmp <- tempfile(fileext = ".rds")
-
-  saveRDS(c(list(version = 6), project_snapshot()), tmp)
-
+  dir <- tryCatch(qc_write_project_folder(c(list(version = 6), project_snapshot())),
+                  error = function(e) { showNotification(paste("Save failed:", conditionMessage(e)), type = "error", duration = 10); NULL })
+  req(dir)
+  on.exit(unlink(dirname(dir), recursive = TRUE))
+  enc   <- function(p) jsonlite::base64_enc(readBin(p, "raw", file.info(p)$size))
+  files <- list.files(dir, full.names = TRUE)
   session$sendCustomMessage("save_data", list(
-    b64  = jsonlite::base64_enc(readBin(tmp, "raw", file.info(tmp)$size)),
-    name = paste0("qcoder_project_", format(Sys.time(), "%Y-%m-%d_%H%M"), ".rds")  ))
-  dirty_srv(FALSE)                                           # saved: no unsaved-changes warning
-  session$sendCustomMessage("dirty", list(on = FALSE))
-  unlink(tmp)
+    files    = lapply(files, function(p) list(name = basename(p), b64 = enc(p))),
+    zip      = enc(qc_zip_project_folder(dir)),
+    zip_name = paste0("qcoder_project_", format(Sys.time(), "%Y-%m-%d_%H%M"), ".zip")))
 })
-observeEvent(input$save_done, showNotification(paste("Project saved to", input$save_done)))
+observeEvent(input$save_done, {
+  d <- input$save_done
+  # Only NOW is the project counted as saved: the browser has confirmed that the files were written.
+  # (Before, it was counted as saved as soon as R had sent the data, even if writing then failed.)
+  dirty_srv(FALSE)
+  session$sendCustomMessage("dirty", list(on = FALSE))
+  showNotification(
+    if (identical(d$how, "folder")) paste0("Project saved in the folder '", d$where, "': project.rds and ", d$n - 1, " readable copies.")
+    else paste0("Project downloaded as ", d$where, ". Unzip it; to continue later, open the project.rds inside."),
+    duration = 6)
+})
 
 #_____________________________ AUTOSAVE in the browser + UNSAVED-CHANGES warning
  

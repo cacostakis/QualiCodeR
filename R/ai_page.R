@@ -6,71 +6,93 @@
 ai_page_ui <- function() {
   nav_panel_hidden(
     value = "ai",
-    h4("4. AI open coding"),
-    p(class = "text-muted",
-      "Choose a theme and describe it. A model running on your own computer suggests coded quotes in small ",
-      "batches. You accept, edit or reject them, and each batch teaches it more about what you mean."),
-    layout_columns(
-      col_widths = c(6, 6),
-      card(
-        card_header("Setup"),
+    h4("4. AI"),
+
+    # ---- first: what should the AI do, and with which model. The settings of the chosen function appear below. ----
+    card(
+      layout_columns(
+        col_widths = c(7, 5),
         radioButtons(
-          "ai_mode", "How should the AI code?",
+          "ai_mode", "What should the AI do?", width = "100%",
+          # Nothing is chosen when the page opens, so the page starts short: the settings of a function
+          # only appear once you pick it.
           choiceNames = list(
-            HTML("<strong>AI-generated open coding</strong><br><span class='text-muted small'>The AI proposes its own codes. It is shown the codes and quotes already in the chosen theme (yours, and AI ones you accepted), but <em>not</em> the rest of your codebook.</span>"),
-            HTML("<strong>AI-generated coding using your existing codebook</strong><br><span class='text-muted small'>The AI may only apply codes you already have. Coming later.</span>")),
-          choiceValues = c("open", "closed"), selected = "open"),
-        hr(),
-        selectInput("ai_model", "Model (runs on your computer, through Ollama)", choices = c("Choose a model..." = "")),
-        uiOutput("ai_ollama_note"),
-        actionButton("ai_refresh", "Check for models", icon = icon("rotate"), class = "btn-sm btn-outline-secondary"),
-        hr(),
-        selectInput("ai_theme", "Theme to code", choices = c("Choose a theme..." = "")),
-        textAreaInput("ai_theme_def", "Theme definition (the AI is told this)", rows = 4, width = "100%"),
-        div(class = "d-flex gap-2 align-items-center",
-            actionButton("ai_def_save", "Save definition", class = "btn-sm btn-outline-primary"),
-            uiOutput("ai_def_status", inline = TRUE)),
-        uiOutput("ai_theme_context"),
-        hr(),
-        p(strong("Text to code")),
-        p(class = "text-muted small",
-          "Leave both boxes empty to code all the text. Choose documents, interview questions, or both, and the AI ",
-          "reads only that text: the answers to the chosen questions, in the chosen documents. ",
-          "The example quotes it learns from are limited to that same text. ",
-          "This applies to training and to the full run."),
-        selectizeInput("ai_docs", "Documents", choices = NULL, multiple = TRUE, width = "100%",
-                       options = list(plugins = list("remove_button"), placeholder = "All documents")),
-        selectizeInput("ai_questions", "Interview questions", choices = NULL, multiple = TRUE, width = "100%",
-                       options = list(plugins = list("remove_button"), placeholder = "All text")),
-        uiOutput("ai_scope_note")
-      ),
-      card(
-        card_header("Run"),
-        uiOutput("ai_checklist"),
-        hr(),
-        p(strong("1. Train the model")),
-        p(class = "text-muted small",
-          "Start here. The AI reads a small sample of your text and proposes coded quotes for this theme. Review them: ",
-          "edit the code, accept or reject. Each round teaches it what you mean. Do this at least once, and ",
-          "ideally several times, before coding the full text."),
-        div(class = "d-flex gap-2 align-items-end flex-wrap",
-            div(style = "width: 170px;",
-                numericInput("ai_n", "Quotes to ask for (1-10)", value = 5, min = 1, max = 10, step = 1, width = "100%")),
-            shinyjs::disabled(actionButton("ai_generate", "Train the model", icon = icon("play"), class = "btn-primary mb-3"))),
-        hr(),
-        p(strong("2. Code full text")),
-        p(class = "text-muted small",
-          "Use this once the last batches looked good. The AI codes every document for this theme using what ",
-          "you have accepted. Results arrive as proposals, not accepted codes, so you can review them later. ",
-          "For better results, first train the model or code some text in this theme yourself."),
-        div(class = "d-flex gap-2 flex-wrap",
-            shinyjs::disabled(actionButton("ai_full", "Code full text", icon = icon("forward"))),
-            shinyjs::hidden(actionButton("ai_full_cancel", "Cancel the run (keeps what was found)", icon = icon("stop"),
-                                         class = "btn-outline-danger"))),
-        uiOutput("ai_full_note")
+            HTML("<strong>Find interview questions</strong><br><span class='text-muted small'>The AI suggests where each question of a questionnaire is asked in each document. You confirm.</span>"),
+            HTML("<strong>Open coding of a theme</strong><br><span class='text-muted small'>The AI proposes its own codes for one theme. It is shown the codes and quotes already in that theme (yours, and AI ones you accepted), but <em>not</em> the rest of your codebook.</span>"),
+            HTML("<strong>Coding with your existing codebook</strong><br><span class='text-muted small'>The AI may only apply codes you already have. Coming later.</span>")),
+          choiceValues = c("questions", "open", "closed"), selected = character(0)),
+        div(
+          selectInput("ai_model", "Model (runs on your computer, through Ollama)", choices = c("Choose a model..." = ""), width = "100%"),
+          uiOutput("ai_ollama_note"),
+          actionButton("ai_refresh", "Check for models", icon = icon("rotate"), class = "btn-sm btn-outline-secondary"))
       )
     ),
-    uiOutput("ai_batch")                              # the latest batch of proposed quotes
+
+    # ---- open coding of a theme ----
+    conditionalPanel(
+      condition = "input.ai_mode == 'open'",
+      h4(class = "mt-4", icon("tags"), " Open coding of a theme"),                 # heading: which function is showing
+      p(class = "text-muted",
+        "Choose a theme and describe it. The model suggests coded quotes in small batches. You accept, edit or reject ",
+        "them, and each batch shows it more of what you mean."),
+      layout_columns(
+        col_widths = c(6, 6),
+        card(
+          card_header("Setup"),
+          selectInput("ai_theme", "Theme to code", choices = c("Choose a theme..." = "")),
+          textAreaInput("ai_theme_def", "Theme definition (the AI is told this)", rows = 4, width = "100%"),
+          div(class = "d-flex gap-2 align-items-center",
+              actionButton("ai_def_save", "Save definition", class = "btn-sm btn-outline-primary"),
+              uiOutput("ai_def_status", inline = TRUE)),
+          uiOutput("ai_theme_context"),
+          hr(),
+          p(strong("Text to code")),
+          p(class = "text-muted small",
+            "Leave both boxes empty to code all the text. Choose documents, interview questions, or both, and the AI ",
+            "reads only that text: the answers to the chosen questions, in the chosen documents. ",
+            "The example quotes it learns from are limited to that same text. ",
+            "This applies to training and to the full run."),
+          selectizeInput("ai_docs", "Documents", choices = NULL, multiple = TRUE, width = "100%",
+                         options = list(plugins = list("remove_button"), placeholder = "All documents")),
+          selectizeInput("ai_questions", "Interview questions", choices = NULL, multiple = TRUE, width = "100%",
+                         options = list(plugins = list("remove_button"), placeholder = "All text")),
+          uiOutput("ai_scope_note")
+        ),
+        card(
+          card_header("Run"),
+          uiOutput("ai_checklist"),
+          hr(),
+          p(strong("1. Train the model")),
+          p(class = "text-muted small",
+            "Start here. The AI reads a small sample of your text and proposes coded quotes for this theme. Review them: ",
+            "edit the code, accept or reject. Each round teaches it what you mean. Do this at least once, and ",
+            "ideally several times, before coding the full text."),
+          div(class = "d-flex gap-2 align-items-end flex-wrap",
+              div(style = "width: 170px;",
+                  numericInput("ai_n", "Quotes to ask for (1-10)", value = 5, min = 1, max = 10, step = 1, width = "100%")),
+              shinyjs::disabled(actionButton("ai_generate", "Train the model", icon = icon("play"), class = "btn-primary mb-3"))),
+          hr(),
+          p(strong("2. Code full text")),
+          p(class = "text-muted small",
+            "Use this once the last batches looked good. The AI codes all the chosen text for this theme. Its quotes ",
+            "arrive with the status 'unreviewed', so you can review them in the Codebook. ",
+            "For better results, first train the model or code some text in this theme yourself."),
+          div(class = "d-flex gap-2 flex-wrap",
+              shinyjs::disabled(actionButton("ai_full", "Code full text", icon = icon("forward"))),
+              shinyjs::hidden(actionButton("ai_full_cancel", "Cancel the run (keeps what was found)", icon = icon("stop"),
+                                           class = "btn-outline-danger"))),
+          uiOutput("ai_full_note")
+        )
+      ),
+      uiOutput("ai_batch")                            # the latest batch of proposed quotes
+    ),
+
+    # ---- find interview questions (R/ai_questions.R) ----
+    conditionalPanel(
+      condition = "input.ai_mode == 'questions'",
+      h4(class = "mt-4", icon("magnifying-glass"), " Find interview questions"),   # heading: which function is showing
+      qf_ui()
+    )
   )
 }
 
@@ -157,7 +179,7 @@ ai_page_server <- function(input, output, session, store) {
   })
   output$ai_def_status <- renderUI({
     if (is.null(theme_id())) return(NULL)
-    if (def_dirty()) span(class = "small text-warning", "Edited, not saved yet")
+    if (def_dirty()) span(class = "small", style = "color: var(--qcoder-warn);", "Edited, not saved yet")
     else if (nzchar(trimws(stored_def(theme_id())))) span(class = "small text-muted", "Saved")
     else span(class = "small text-muted", "No definition yet")
   })
@@ -188,9 +210,9 @@ ai_page_server <- function(input, output, session, store) {
     tagList(
       tags$ul(class = "list-unstyled mb-0",
         lapply(names(items), function(n) tags$li(
-          if (items[[n]]) span(style = "color:#49ac57;", icon("circle-check")) else span(class = "text-muted", icon("circle")),
+          if (items[[n]]) span(style = "color: var(--bs-primary);", icon("circle-check")) else span(class = "text-muted", icon("circle")),
           " ", n))),
-      if (fake_model()) p(class = "small text-warning mb-0 mt-2",
+      if (fake_model()) p(class = "small mb-0 mt-2", style = "color: var(--qcoder-warn);",
         "Test mode: a fake model is answering, not Ollama (options(qcoder.ask) is set)."))
   })
 
@@ -264,7 +286,7 @@ ai_page_server <- function(input, output, session, store) {
   output$ai_scope_note <- renderUI({
     s <- scope_segments()
     chosen <- length(input$ai_docs) > 0 || length(input$ai_questions) > 0
-    if (nrow(s) == 0) return(p(class = "small", style = "color: #f26529;",
+    if (nrow(s) == 0) return(p(class = "small", style = "color: var(--qcoder-warn);",
       "No text matches this choice. Check that the chosen questions are marked in the chosen documents."))
     # chosen questions that are not marked in a document that uses their questionnaire
     q    <- store$questions
@@ -279,7 +301,7 @@ ai_page_server <- function(input, output, session, store) {
       p(class = "small mb-1", paste0(if (chosen) "Chosen text: " else "All text: ",
                                      format(sum(nchar(s$text)), big.mark = ","), " characters in ",
                                      length(unique(s$qcoder_file_name)), " document(s).")),
-      if (length(gaps) > 0) p(class = "small", style = "color: #f26529;",
+      if (length(gaps) > 0) p(class = "small", style = "color: var(--qcoder-warn);",
         paste0("Not marked in the document, so not coded: ", paste(gaps, collapse = "; "), ".")))
   })
 
@@ -418,10 +440,10 @@ ai_page_server <- function(input, output, session, store) {
           tags$strong("Part 2: the request and the text"),
           tags$pre(class = "mt-1 p-2 border rounded", style = "white-space: pre-wrap; font-size: 0.8rem;", b$user_prompt))),
       tags$style(HTML("
-        .qc-ai-code label { color: #84d0d4; font-weight: 700; font-size: 0.78rem; letter-spacing: 0.05em; text-transform: uppercase; }
+        .qc-ai-code label { color: var(--qcoder-accent); font-weight: 700; font-size: 0.78rem; letter-spacing: 0.05em; text-transform: uppercase; }
         .qc-ai-code input.form-control, .qc-ai-code input.form-control:focus {
-          font-weight: 700; font-size: 1.05rem; color: #fff;
-          background-color: rgba(132, 208, 212, 0.16); border: 2px solid #84d0d4; }
+          font-weight: 700; font-size: 1.05rem; color: var(--qcoder-accent-fg);
+          background-color: var(--qcoder-accent-bg); border: 2px solid var(--qcoder-accent); }
       ")),
       p(class = "small mb-2", paste0("Waiting for review: ", nrow(waiting), ".  Accepted so far: ", nrow(accepted),
                                      ".  Rejected so far: ", n_rej, ".")),
@@ -458,6 +480,10 @@ ai_page_server <- function(input, output, session, store) {
     if (!ready()) "Locked: finish the checklist first." else ""
   })
   # STEP 5: the full-text run itself is in R/ai_full.R
+  # "Find interview questions" is in R/ai_questions.R
+  qf_server(input, output, session, store, list(
+    fake_questions = function() !is.null(getOption("qcoder.ask_questions"))))
+
   ai_full_server(input, output, session, store, list(
     theme_id = theme_id, stored_def = stored_def, fake_model = fake_model,
     full_state = full_state, theme_material = theme_material, segments = scope_segments))

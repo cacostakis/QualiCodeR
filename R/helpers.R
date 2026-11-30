@@ -126,14 +126,25 @@ build_csv_wide <- function(files, case_col, text_cols) {
 }
 
 #_____________ RDS Project Upload 
+# Opens a project file of ANY age: whatever an older file is missing is filled in below, so old
+# projects keep opening as the app grows. (dev/check_old_projects.R tests this.)
+# A file that cannot be read at all gets a plain message saying why, not R's own wording.
 read_qcoder_project <- function(path) {
-  proj <- readRDS(path)
+  if (isTRUE(file.info(path)$size == 0))
+    stop("This project file is empty (0 KB), so there is nothing in it to open. It was probably damaged while ",
+         "it was being saved. Open an earlier save, or restart the app and use 'Restore' if it offers your last session.",
+         call. = FALSE)
+  proj <- tryCatch(readRDS(path), error = function(e)
+    stop("This file could not be read. It is damaged, or it is not a QualiCodeR project file. (R said: ",
+         conditionMessage(e), ")", call. = FALSE))
   if (!is.list(proj) || !all(c("files", "codes") %in% names(proj))) {
-    stop("That doesn't look like a qcoder project file.")
+    stop("That doesn't look like a QualiCodeR project file.", call. = FALSE)
   }
   if (!"coder" %in% names(proj$codes))                      # older project files: no coder recorded
     proj$codes$coder <- rep("", nrow(proj$codes))
 
+  if (is.null(proj$themes))      proj$themes      <- empty_themes()      # the earliest files: no themes at all
+  if (is.null(proj$theme_codes)) proj$theme_codes <- empty_theme_codes()
   if (!is.null(proj$themes) && !"definition" %in% names(proj$themes))   # older files: no theme definitions
     proj$themes$definition <- rep("", nrow(proj$themes))
   
@@ -144,7 +155,7 @@ read_qcoder_project <- function(path) {
   if (is.null(proj$ai_feedback))    proj$ai_feedback    <- empty_ai_feedback()
   if (is.null(proj$ai_runs))        proj$ai_runs        <- empty_ai_runs()
   proj$codes$status[proj$codes$status %in% "AI unreviewed"] <- "unreviewed"   # the status word was renamed
-  if (is.null(proj$questions)) proj$questions <- empty_questions()      # older files: no questionnaires
+  proj$questions <- qs_fill(proj$questions)                 # older files: no questionnaires, or not all of their tables
   if (!"qcoder_file_name" %in% names(proj$ai_runs))         # older files: runs were not logged per document
     proj$ai_runs$qcoder_file_name <- rep(NA_character_, nrow(proj$ai_runs))
   proj

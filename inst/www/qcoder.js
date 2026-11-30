@@ -74,9 +74,14 @@ function qcoderPaint() {
   var idx = [0];
   for (var ch of node.nodeValue) idx.push(idx[idx.length - 1] + ch.length);
   qcoderIdx = idx; 
+  // the highlight colours come from the theme (R/theme.R), so they differ between light and dark mode
   var cs = getComputedStyle(document.documentElement);
-  var rgb = cs.getPropertyValue('--qcoder-hl-rgb').trim() || QCODER_RGB;
-  var alpha = cs.getPropertyValue('--qcoder-hl-alpha').trim() || QCODER_ALPHA;
+  var colour = function(what, rgb0, alpha0) {
+    return 'rgba(' + (cs.getPropertyValue('--qcoder-' + what + '-rgb').trim() || rgb0) + ',' +
+                     (cs.getPropertyValue('--qcoder-' + what + '-alpha').trim() || alpha0) + ')';
+  };
+  var colCode = colour('hl', QCODER_RGB, QCODER_ALPHA), colAi = colour('ai', QCODER_AI_RGB, QCODER_ALPHA);
+  var colQ = colour('q', QCODER_Q_RGB, 0.35), colNone = colour('none', '160,160,160', 0.28);
   var n = idx.length - 1, css = '';
   qcoderSegs.forEach(function(s) {
     var a = Math.max(0, s.start - 1), b = Math.min(n, s.end);
@@ -85,8 +90,8 @@ function qcoderPaint() {
     var name = 'qcoder-c' + s.id;
     CSS.highlights.set(name, new Highlight(r));
     qcoderNames.push(name);
-    var col = (s.status && s.status !== 'accepted') ? QCODER_AI_RGB : rgb;   // unreviewed quotes: orange
-    css += '::highlight(' + name + '){background-color:rgba(' + col + ',' + alpha + ');}';
+    var col = (s.status && s.status !== 'accepted') ? colAi : colCode;   // unreviewed quotes: orange
+    css += '::highlight(' + name + '){background-color:' + col + ';}';
   });
   qcoderQs.forEach(function(q, i) {         // marked interview questions: violet and underlined
     var a = Math.max(0, q.start - 1), b = Math.min(n, q.end);
@@ -96,9 +101,10 @@ function qcoderPaint() {
     CSS.highlights.set(name, new Highlight(r));
     qcoderNames.push(name);
     css += q.none                               // text marked "Not under any question": grey, dotted underline
-      ? '::highlight(' + name + '){background-color:rgba(160,160,160,0.28);text-decoration:underline dotted;}'
-      : '::highlight(' + name + '){background-color:rgba(' + QCODER_Q_RGB + ',0.35);text-decoration:underline;}';
+      ? '::highlight(' + name + '){background-color:' + colNone + ';text-decoration:underline dotted;}'
+      : '::highlight(' + name + '){background-color:' + colQ + ';text-decoration:underline;}';
   });
+  css += '::highlight(qcoder-held){background-color:' + colour('held', '132, 208, 212', 0.40) + ';}';   // the text you have selected
   st.textContent = css;
 }
 
@@ -185,43 +191,52 @@ $(document).on('click', '#pick_code', function() {
 });
 
 
-// ---- Save project: browse window (Chrome/Edge); falls back to a normal download elsewhere ----
-var qcoderSaveHandle = null;
+// ---- Save project: writes a project FOLDER: project.rds plus readable .csv copies (see R/export.R). ----
+// Chrome and Edge can write into a folder you choose, and later Saves update the same folder.
+// Other browsers cannot, so they download the same files as one .zip.
+var qcoderDirHandle = null;
 
 $(document).on('click', '#save_project', async function(e) {
-  if (e.shiftKey) qcoderSaveHandle = null;          // Shift+click = pick a new file
-  if (window.showSaveFilePicker && !qcoderSaveHandle) {
-    var d = new Date();
-var p2 = function(n) { return String(n).padStart(2, '0'); };
-    var stamp = d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + '_' + p2(d.getHours()) + p2(d.getMinutes());    try {
-      qcoderSaveHandle = await window.showSaveFilePicker({
-        suggestedName: 'qcoder_project_' + stamp + '.rds',
-        types: [{description: 'qcoder project', accept: {'application/octet-stream': ['.rds']}}]
-      });
+  if (e.shiftKey) qcoderDirHandle = null;           // Shift+click = pick a different folder
+  if (window.showDirectoryPicker && !qcoderDirHandle) {
+    try {
+      qcoderDirHandle = await window.showDirectoryPicker({mode: 'readwrite', id: 'qcoder-project'});
     } catch (err) {
-          if (err && err.name === 'AbortError') return;      // you closed the window: do nothing
-          console.warn('Save window unavailable, using a normal download:', err);
-          qcoderSaveHandle = null;                           // anything else: fall back to a download
-        }  }
+      if (err && err.name === 'AbortError') return;      // you closed the window: do nothing
+      console.warn('Folder window unavailable, using a .zip download:', err);
+      qcoderDirHandle = null;                            // anything else: fall back to a .zip
+    }
+  }
   Shiny.setInputValue('save_request', Date.now(), {priority: 'event'});
 });
 
-Shiny.addCustomMessageHandler('save_data', async function(x) {
-  var bin = atob(x.b64), bytes = new Uint8Array(bin.length);
+function qcoderBytes(b64) {
+  var bin = atob(b64), bytes = new Uint8Array(bin.length);
   for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  if (qcoderSaveHandle) {
+  return bytes;
+}
+
+Shiny.addCustomMessageHandler('save_data', async function(x) {
+  if (qcoderDirHandle) {
     try {
-      var w = await qcoderSaveHandle.createWritable();
-      await w.write(bytes);
-      await w.close();
-      Shiny.setInputValue('save_done', qcoderSaveHandle.name, {priority: 'event'});
+      for (var i = 0; i < x.files.length; i++) {
+        var fh = await qcoderDirHandle.getFileHandle(x.files[i].name, {create: true});
+        var w = await fh.createWritable();
+        await w.write(qcoderBytes(x.files[i].b64));
+        await w.close();
+      }
+      Shiny.setInputValue('save_done', {how: 'folder', where: qcoderDirHandle.name, n: x.files.length}, {priority: 'event'});
       return;
-    } catch (err) { qcoderSaveHandle = null; }       // permission lost: fall back to download
+    } catch (err) {                                   // permission lost or a file is open elsewhere: fall back to a .zip
+      console.warn('Could not write into the folder, using a .zip download:', err);
+      qcoderDirHandle = null;
+    }
   }
   var a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([bytes]));
-  a.download = x.name;
+  a.href = URL.createObjectURL(new Blob([qcoderBytes(x.zip)]));
+  a.download = x.zip_name;
   document.body.appendChild(a); a.click(); a.remove();
+  Shiny.setInputValue('save_done', {how: 'zip', where: x.zip_name, n: x.files.length}, {priority: 'event'});
 });
 
 // ---- Hold the exact text of a coded segment (start/end are 1-based, as in the table) ----
@@ -329,3 +344,52 @@ document.addEventListener('shown.bs.modal', function() {   // start typing strai
 });
 
 
+
+// ---- Keep your place: when part of the page is redrawn, scrolling must NOT jump back to the top ----
+// Many actions (renaming a code, accepting a quote, folding a theme, saving a comment ...) make R redraw a
+// table or a list. While it is redrawn it is briefly empty, so the browser scrolls its box back to the top.
+// Here we note how far every surrounding box was scrolled just before the redraw, and put it back after.
+// The one exception is the document text: opening another document should start at the top.
+var qcoderPlace = {};                                  // output id -> [{el: scrolling box, top: how far it was scrolled}]
+var QCODER_PLACE_SKIP = {doc_view: true};
+
+function qcoderNotePlace(el) {
+  if (!el || !el.id || QCODER_PLACE_SKIP[el.id] || qcoderPlace[el.id]) return;
+  var boxes = [];
+  for (var p = el.parentElement; p; p = p.parentElement) {
+    if (p.scrollTop > 0) boxes.push({el: p, top: p.scrollTop});
+  }
+  if (boxes.length) qcoderPlace[el.id] = boxes;
+}
+function qcoderRestorePlace(id) {
+  var boxes = qcoderPlace[id];
+  if (!boxes) return;
+  var put = function() {
+    boxes.forEach(function(b) { if (document.contains(b.el) && b.el.scrollTop !== b.top) b.el.scrollTop = b.top; });
+  };
+  put(); requestAnimationFrame(put);                   // now, and again once the new content has its full height
+  [60, 200, 500].forEach(function(ms) { setTimeout(put, ms); });
+  setTimeout(function() { delete qcoderPlace[id]; }, 700);
+}
+$(document).on('shiny:recalculating shiny:value', function(e) { qcoderNotePlace(e.target); });
+$(document).on('shiny:recalculated', function(e) { if (e.target && e.target.id) qcoderRestorePlace(e.target.id); });
+$(document).on('init.dt draw.dt', function(e) {        // tables finish drawing a moment later than other parts
+  var out = e.target.closest && e.target.closest('.shiny-bound-output');
+  if (out && out.id) qcoderRestorePlace(out.id);
+});
+
+// ---- Light / dark mode: remember the choice in this browser, and repaint the highlights when it changes ----
+(function() {
+  var saved = null;
+  try { saved = localStorage.getItem('qcoder-mode'); } catch (e) {}
+  if (saved === 'light' || saved === 'dark') document.documentElement.setAttribute('data-bs-theme', saved);
+  $(function() {
+    var sw = document.querySelector('bslib-input-dark-mode');
+    if (sw && (saved === 'light' || saved === 'dark')) sw.setAttribute('mode', saved);
+    new MutationObserver(function() {
+      var m = document.documentElement.getAttribute('data-bs-theme');
+      try { if (m) localStorage.setItem('qcoder-mode', m); } catch (e) {}
+      qcoderPaint();
+    }).observe(document.documentElement, {attributes: true, attributeFilter: ['data-bs-theme']});
+  });
+})();

@@ -36,7 +36,7 @@ ai_full_server <- function(input, output, session, store, h) {
     id <- h$theme_id()
     n_examples <- if (is.null(id)) 0L else nrow(h$theme_material(id)$examples)
     tagList(
-      if (!nzchar(h$full_state())) p(class = "small mt-3 mb-0", style = if (n_examples == 0) "color: #f26529;" else NULL,
+      if (!nzchar(h$full_state())) p(class = "small mt-3 mb-0", style = if (n_examples == 0) "color: var(--qcoder-warn);" else NULL,
         if (n_examples == 0) paste0("Caution: there are no coded or accepted quotes for this theme in the text you chose, so the AI has only the theme ",
                                     "definition to go on. Train the model or code some text in this theme first for better results.")
         else paste0("The AI will learn from ", n_examples, " quote(s) already coded or accepted for this theme in the text you chose.")),
@@ -111,7 +111,7 @@ ai_full_server <- function(input, output, session, store, h) {
              strong(format(sum(nchar(plan$segs$text)), big.mark = ",")), " characters in ",
              strong(length(unique(plan$segs$qcoder_file_name))), " document(s). That takes ",
              strong(length(plan$groups)), " request(s) to the model."),
-      if (nzchar(plan$prompt$note)) p(class = "text-warning small", plan$prompt$note),
+      if (nzchar(plan$prompt$note)) p(class = "small", style = "color: var(--qcoder-warn);", plan$prompt$note),
       if (nrow(plan$mat$examples) == 0) div(class = "alert alert-warning py-2 small",
         "Caution: there are no coded or accepted quotes for this theme in the text you chose, so the AI has only the theme definition to go on. ",
         "For better results, train the model or code some text in this theme first."))

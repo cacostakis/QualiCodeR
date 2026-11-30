@@ -19,4 +19,21 @@ options(qcoder.ask = function(system, user) {
   list(excerpts = out)
 })
 
+# The same for "Find interview questions": a fake model that pairs each question with a line that looks like
+# an interviewer's turn (a short label and a colon at the start of the line). For the first question it also
+# offers a second place, and it finds nothing for the last question, so you can see both cases.
+options(qcoder.ask_questions = function(system, user) {
+  Sys.sleep(1.5)
+  q_nos  <- as.integer(sub("^Q([0-9]+)\\..*$", "\\1", grep("^Q[0-9]+\\. ", strsplit(system, "\n")[[1]], value = TRUE)))
+  lines  <- strsplit(user, "\n")[[1]]
+  asked  <- lines[grepl("^[A-Za-z ]{1,25}:", lines) & grepl("\\?", lines)]
+  out <- list()
+  for (k in seq_along(q_nos)) {
+    if (k > length(asked) || (k == length(q_nos) && length(q_nos) > 1)) next
+    out[[length(out) + 1]] <- list(question = q_nos[k], rank = 1L, quote = sub("^[A-Za-z ]{1,25}:\\s*", "", asked[k]))   # without the label on purpose
+    if (k == 1 && length(asked) > 1) out[[length(out) + 1]] <- list(question = q_nos[k], rank = 2L, quote = asked[2])
+  }
+  list(matches = out)
+})
+
 run_app(launch.browser = interactive(), port = 3939)

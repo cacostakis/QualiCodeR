@@ -15,8 +15,6 @@ app_ui <- function() {
       .qc-nav-bar > .sidebar-content { align-items: center; padding: 12px 6px; gap: 8px; }
       .qc-nav { width: 42px; height: 42px; padding: 0; }
       .qc-nav.active { background-color: var(--bs-primary); border-color: var(--bs-primary); color: #fff; }
-      :root { --qcoder-hl-rgb: 73, 172, 87; --qcoder-hl-alpha: 0.28; }
-      ::highlight(qcoder-held) { background-color: rgba(132, 208, 212, 0.40); }
           ")),
     # the "?v=" part changes whenever qcoder.js is edited, so the browser never keeps using an old copy
     tags$head(tags$script(src = paste0("qcoder-assets/qcoder.js?v=", as.integer(
@@ -32,11 +30,14 @@ app_ui <- function() {
       nav_btn("go_codebook", "book",        "3. Codebook"),
       nav_btn("go_ai",       "robot",       "4. AI open coding"),
       hr(),
+      # light / dark switch. Starts dark; the browser remembers your choice (see qcoder.js)
+      div(class = "qc-mode-switch", title = "Switch between light and dark", input_dark_mode(id = "color_mode", mode = "dark")),
+      hr(),
       div(style = "display: none;", fileInput("proj_file", NULL, accept = ".rds")),   # hidden picker
-      actionButton("open_project", NULL, icon = icon("folder-open"), title = "Open project (.rds)",
+      actionButton("open_project", NULL, icon = icon("folder-open"), title = "Open a saved project: choose project.rds in the project folder, or an older single .rds file",
                     class = "qc-nav btn-outline-secondary",
                     onclick = "document.getElementById('proj_file').click();"),
-      actionButton("save_project", NULL, icon = icon("download"), title = "Save project", class = "qc-nav btn-outline-secondary")
+      actionButton("save_project", NULL, icon = icon("download"), title = "Save project (writes a project folder)", class = "qc-nav btn-outline-secondary")
     ),
 
   # ________________________________________________
@@ -50,7 +51,7 @@ app_ui <- function() {
       p(HTML("File type <strong>.docx</strong> is a simple upload with no inputs needed. The file will be parsed on sentence ending punctuation, and turned into a .csv output, where each row is one 'sentence' from the original text. <br>
          File type <strong>'long .csv'</strong> implies that the data has already been formated so each row is one sentence, and there is only one column of text for qualitative coding. You can upload more than one file under this option, but the text for coding must sit under the same column name, and you will be expected to select that column name for ALL files in the batch upload.<br>
          File type <strong>'wide .csv'</strong> assumes that each row is equivalent to one 'case' or interview. The file will be formated to a long .csv, and you will select the columns which are codable text, in addition to the 'case' identity column. A new .csv file will be created for each row using the case identity name from that case column.<br>
-         File type <strong>'Previous project (.rds)'</strong> accepts an R .rds file that is a list consisting of two dataframes: one which stores each text dataset and metadata, and another which contains long format codes.")),
+         <strong>To open a saved project</strong>, do not upload it here: click the folder icon in the strip on the left and choose the project file. That is <strong>project.rds</strong> inside a project folder, or a single <strong>.rds</strong> file saved by an older version of the app.")),
       
       # fileInput()
         # UI: inside accordion_panel("1. Upload data", value = "upload", ...)
