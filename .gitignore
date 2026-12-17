@@ -4,3 +4,6 @@
 .Ruserdata
 *.rds
 .claude/
+
+# local test helper (fake AI model), not shared
+dev/run_fake_ai.R
