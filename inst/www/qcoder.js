@@ -318,6 +318,22 @@ Shiny.addCustomMessageHandler('autosave_get', function(x) {        // user chose
   });
 });
  
+// a short two-note chime when an AI job finishes (R sends 'qc_chime'); played by the browser, so no sound file is needed
+var qcoderAudio = null;
+Shiny.addCustomMessageHandler('qc_chime', function(x) {
+  try {
+    qcoderAudio = qcoderAudio || new (window.AudioContext || window.webkitAudioContext)();
+    if (qcoderAudio.state === 'suspended') qcoderAudio.resume();
+    [[660, 0], [880, 0.18]].forEach(function(n) {
+      var o = qcoderAudio.createOscillator(), g = qcoderAudio.createGain(), t = qcoderAudio.currentTime + n[1];
+      o.type = 'sine'; o.frequency.value = n[0];
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.25, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.5);
+      o.connect(g); g.connect(qcoderAudio.destination); o.start(t); o.stop(t + 0.55);
+    });
+  } catch (err) {}
+});
+
 var qcoderDirty = false;                                           // changes since the last Save project
 Shiny.addCustomMessageHandler('dirty', function(x) { qcoderDirty = !!x.on; });
 window.addEventListener('beforeunload', function(e) {

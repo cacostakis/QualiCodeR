@@ -18,9 +18,9 @@ ai_page_ui <- function() {
           # only appear once you pick it.
           choiceNames = list(
             HTML("<strong>Find interview questions</strong><br><span class='text-muted small'>The AI suggests where each question of a questionnaire is asked in each document. You confirm.</span>"),
-            HTML("<strong>Open coding of a theme</strong><br><span class='text-muted small'>The AI proposes its own codes for one theme. It is shown the codes and quotes already in that theme (yours, and AI ones you accepted), but <em>not</em> the rest of your codebook.</span>"),
-            HTML("<strong>Coding with your existing codebook</strong><br><span class='text-muted small'>The AI may only apply codes you already have. Coming later.</span>")),
-          choiceValues = c("questions", "open", "closed"), selected = character(0)),
+            HTML("<strong>AI-generated coding</strong><br><span class='text-muted small'>The AI codes your text for one theme: either it may propose new codes as well as use your existing ones, or it uses only your existing codes. You choose below.</span>"),
+            HTML("<strong>AI-generated sub-themes</strong><br><span class='text-muted small'>Choose a theme. The AI suggests sub-themes inside it (a name and a definition each). You tick the ones to add to the codebook. It does not move any codes.</span>")),
+          choiceValues = c("questions", "coding", "subthemes"), selected = character(0)),
         div(
           selectInput("ai_model", "Model (runs on your computer, through Ollama)", choices = c("Choose a model..." = ""), width = "100%"),
           uiOutput("ai_ollama_note"),
@@ -30,15 +30,16 @@ ai_page_ui <- function() {
 
     # ---- open coding of a theme ----
     conditionalPanel(
-      condition = "input.ai_mode == 'open'",
-      h4(class = "mt-4", icon("tags"), " Open coding of a theme"),                 # heading: which function is showing
-      p(class = "text-muted",
-        "Choose a theme and describe it. The model suggests coded quotes in small batches. You accept, edit or reject ",
-        "them, and each batch shows it more of what you mean."),
+      condition = "input.ai_mode == 'coding'",
+      uiOutput("ai_mode_head"),                                                   # heading: which function is showing
       layout_columns(
         col_widths = c(6, 6),
         card(
           card_header("Setup"),
+          radioButtons("ai_code_kind", "Which codes may the AI use?", width = "100%", selected = "open",
+                       choiceNames = c("The AI may propose new codes, in addition to your existing codes",
+                                       "The AI uses only your existing codes"),
+                       choiceValues = c("open", "closed")),
           selectInput("ai_theme", "Theme to code", choices = c("Choose a theme..." = "")),
           textAreaInput("ai_theme_def", "Theme definition (the AI is told this)", rows = 4, width = "100%"),
           div(class = "d-flex gap-2 align-items-center",
@@ -61,22 +62,37 @@ ai_page_ui <- function() {
         card(
           card_header("Run"),
           uiOutput("ai_checklist"),
+          checkboxInput("ai_sound", "Play a sound when the AI finishes", value = TRUE),
+          checkboxInput("ai_awake", "Keep the computer awake while the AI runs", value = TRUE),
           hr(),
-          p(strong("1. Train the model")),
-          p(class = "text-muted small",
-            "Start here. The AI reads a small sample of your text and proposes coded quotes for this theme. Review them: ",
-            "edit the code, accept or reject. Each round teaches it what you mean. Do this at least once, and ",
-            "ideally several times, before coding the full text."),
+          conditionalPanel("input.ai_code_kind == 'open'",
+            p(strong("1. Train the model")),
+            p(class = "text-muted small",
+              "Start here. The AI reads a small sample of your text and proposes coded quotes for this theme. Review them: ",
+              "edit the code, accept or reject. Each round teaches it what you mean. Do this at least once, and ",
+              "ideally several times, before coding the full text.")),
+          conditionalPanel("input.ai_code_kind == 'closed'",
+            p(strong("Train the model (optional)")),
+            p(class = "text-muted small",
+              "Training the AI is optional since the AI will only use your existing codebook. However, training the AI may improve ",
+              "the quality of outputs. Training is also a way to check a small sample first. The AI will propose coded quotes, ",
+              "and you can accept or reject them.")),
           div(class = "d-flex gap-2 align-items-end flex-wrap",
               div(style = "width: 170px;",
                   numericInput("ai_n", "Quotes to ask for (1-10)", value = 5, min = 1, max = 10, step = 1, width = "100%")),
               shinyjs::disabled(actionButton("ai_generate", "Train the model", icon = icon("play"), class = "btn-primary mb-3"))),
           hr(),
-          p(strong("2. Code full text")),
-          p(class = "text-muted small",
-            "Use this once the last batches looked good. The AI codes all the chosen text for this theme. Its quotes ",
-            "arrive with the status 'unreviewed', so you can review them in the Codebook. ",
-            "For better results, first train the model or code some text in this theme yourself."),
+          conditionalPanel("input.ai_code_kind == 'open'",
+            p(strong("2. Code full text")),
+            p(class = "text-muted small",
+              "Use this once the last batches looked good. The AI codes all the chosen text for this theme. Its quotes ",
+              "arrive with the status 'unreviewed', so you can review them in the Codebook. ",
+              "For better results, first train the model or code some text in this theme yourself.")),
+          conditionalPanel("input.ai_code_kind == 'closed'",
+            p(strong("Code full text")),
+            p(class = "text-muted small",
+              "The AI codes all the chosen text with the codes of this theme. Its quotes arrive with the status 'unreviewed', ",
+              "so you can review them in the Codebook.")),
           div(class = "d-flex gap-2 flex-wrap",
               shinyjs::disabled(actionButton("ai_full", "Code full text", icon = icon("forward"))),
               shinyjs::hidden(actionButton("ai_full_cancel", "Cancel the run (keeps what was found)", icon = icon("stop"),
@@ -86,6 +102,9 @@ ai_page_ui <- function() {
       ),
       uiOutput("ai_batch")                            # the latest batch of proposed quotes
     ),
+
+    # ---- AI-generated sub-themes (R/ai_subthemes.R) ----
+    conditionalPanel(condition = "input.ai_mode == 'subthemes'", st_ui()),
 
     # ---- find interview questions (R/ai_questions.R) ----
     conditionalPanel(
@@ -100,10 +119,22 @@ ai_page_server <- function(input, output, session, store) {
 
   nz <- function(x) !is.null(x) && length(x) == 1 && !is.na(x) && nzchar(x)
 
-  # the "existing codebook" mode is shown but cannot be chosen yet
-  session$onFlushed(function() {
-    shinyjs::runjs("$('input[name=ai_mode][value=closed]').prop('disabled', true).closest('label').css({opacity: 0.55, cursor: 'not-allowed'});")
-  }, once = TRUE)
+  # closed coding = the same page and the same steps as open coding; the AI may only use the codes already in the theme (R/ai_closed.R)
+  is_closed <- reactive(identical(input$ai_code_kind, "closed"))
+  closed_spec <- function(id) if (isTRUE(isolate(is_closed()))) qc_closed_spec(store$theme_codes, store$themes, id, store$code_defs) else NULL
+
+  output$ai_mode_head <- renderUI({
+    if (is_closed()) tagList(
+      h4(class = "mt-4", icon("tags"), " AI-generated coding"),
+      p(class = "text-muted",
+        "Choose a theme. The AI may only use the codes already in that theme (and its sub-themes), each with its definition and example quotes. ",
+        "It suggests coded quotes in small batches, and you accept, edit or reject them. To add a new code to the theme, use the Codebook first."))
+    else tagList(
+      h4(class = "mt-4", icon("tags"), " AI-generated coding"),
+      p(class = "text-muted",
+        "Choose a theme and describe it. The model suggests coded quotes in small batches. You accept, edit or reject ",
+        "them, and each batch shows it more of what you mean."))
+  })
 
   # ---- Ollama and the model list ----
   ollama <- reactiveVal(NULL)                       # NULL = not checked yet
@@ -192,18 +223,23 @@ ai_page_server <- function(input, output, session, store) {
     div(class = "small text-muted mt-2",
         p(strong("Already in this theme: "), if (length(codes)) paste(codes, collapse = ", ") else "no codes yet"),
         if (length(subs)) p(strong("Sub-themes: "), paste(subs, collapse = ", ")),
-        p(em("The AI is shown these codes with their quotes (including codes in the sub-themes), so it can reuse a code ",
-             "that fits or propose a new one. You decide what to keep.")))
+        if (is_closed()) p(em("The AI may use ONLY these codes (including codes in the sub-themes), and is shown each with its definition and quotes."))
+        else p(em("The AI is shown these codes with their quotes (including codes in the sub-themes), so it can reuse a code ",
+                  "that fits or propose a new one. You decide what to keep.")))
   })
 
   # ---- what is still missing before the AI can run ----
   ready_items <- reactive({
     o <- ollama(); id <- theme_id(); fake <- fake_model()
-    list("Ollama is running"              = fake || (!is.null(o) && o$ok),
-         "A local model is chosen"        = fake || nz(input$ai_model),
-         "At least one document is loaded" = nrow(store$files) > 0,
-         "A theme is chosen"              = !is.null(id),
-         "The theme has a saved definition" = !is.null(id) && nzchar(trimws(stored_def(id))))
+    items <- list("Ollama is running"              = fake || (!is.null(o) && o$ok),
+                  "A local model is chosen"        = fake || nz(input$ai_model),
+                  "At least one document is loaded" = nrow(store$files) > 0,
+                  "A theme is chosen"              = !is.null(id),
+                  "The theme has a saved definition" = !is.null(id) && nzchar(trimws(stored_def(id))))
+    if (is_closed())                                  # closed coding needs codes to choose from
+      items[["The theme has at least one code to choose from"]] <-
+        !is.null(id) && nrow(qc_closed_spec(store$theme_codes, store$themes, id, store$code_defs)) > 0
+    items
   })
   output$ai_checklist <- renderUI({
     items <- ready_items()
@@ -230,7 +266,7 @@ ai_page_server <- function(input, output, session, store) {
   theme_material <- function(id) {
     earlier  <- store$proposed_codes[store$proposed_codes$theme_id == id, ]
     in_theme <- store$theme_codes$code[store$theme_codes$theme_id %in% c(id, th_descendants(store$themes, id))]
-    mine     <- store$codes[store$codes$code %in% in_theme & store$codes$status == "accepted", ]
+    mine     <- store$codes[store$codes$code %in% in_theme, ]      # every quote in the codebook counts, reviewed or not
     acc      <- earlier[earlier$status == "accepted", ]
     cols     <- c("qcoder_file_name", "char_start", "char_end", "code")
     # What the AI is SHOWN is limited to the text chosen under "Text to code": only example quotes and
@@ -313,22 +349,26 @@ ai_page_server <- function(input, output, session, store) {
     if (length(n) != 1 || is.na(n) || n < 1 || n > 10) {
       showNotification("Choose a number of quotes from 1 to 10.", type = "warning"); return()
     }
-    n_chunks <- if (n > 5) 4 else 3                   # chunks the model reads: one more when you ask for many quotes
     id      <- theme_id()
+    awake   <- qc_awake_start(input); on.exit(qc_awake_stop(awake), add = TRUE)        # no sleeping in the middle of a run
     th_name <- store$themes$theme[store$themes$theme_id == id][1]
     model   <- if (fake_model()) "test (fake model)" else input$ai_model
     run_id  <- max(c(0L, store$ai_runs$run_id)) + 1L
     round   <- sum(store$ai_runs$theme_id == id) + 1L                # batch number for this theme
     mat     <- theme_material(id)                     # STEP 4c: what is already coded for this theme
+    closed  <- closed_spec(id)                        # NULL = open coding; otherwise the only codes the AI may use
     notes   <- character()                            # what the working parts report while they run
     res <- withProgress(
       message = paste0("Asking the model for ", n, if (n == 1) " quote..." else " quotes..."),
-      detail  = "This can take a minute. The app waits until the model answers.", value = NULL, {
+      detail  = "The app asks again until it has them all, runs out of time, or the model finds no more.", value = NULL, {
         tryCatch(
           withCallingHandlers(
-            qc_generate_batch(store$files, th_name, stored_def(id), model, n = n,
-                              chunks = pool[sample(nrow(pool), min(n_chunks, nrow(pool))), ],
-                              examples = mat$examples, bad_examples = mat$bad, existing = mat$coded, round = round),
+            qc_train_until(pool, n,
+              generate = function(chunks, request, extra)
+                qc_generate_batch(store$files, th_name, stored_def(id), model, n = n, chunks = chunks, request = request,
+                                  closed = closed, examples = mat$examples, bad_examples = mat$bad,
+                                  existing = dplyr::bind_rows(mat$coded, extra), round = round),
+              progress = function(msg) setProgress(detail = msg)),
             message = function(m) { notes <<- c(notes, trimws(conditionMessage(m))); invokeRestart("muffleMessage") }),
           error = function(e) {
             showNotification(paste("The AI run failed:", conditionMessage(e)), type = "error", duration = 10)
@@ -339,11 +379,15 @@ ai_page_server <- function(input, output, session, store) {
     res$notes <- setdiff(notes, qc_summarise_batch(res))          # the summary line is shown separately
     res$theme <- th_name; res$theme_id <- id; res$model <- model
     batch(res)
+    showNotification(paste0("Training stopped because ", res$stop, ". ", nrow(res$proposed), " of ", n,
+                            " quotes found in ", res$passes, if (res$passes == 1) " request." else " requests."),
+                     type = if (isTRUE(res$failed)) "warning" else "message", duration = 12)
+    qc_chime(session, input)
 
     # log the run, and put the kept quotes in the project as cards waiting for review
     store$ai_runs <- dplyr::bind_rows(store$ai_runs, tibble::tibble(
       run_id = run_id, created = as.character(Sys.time()), model = model, theme_id = id,
-      theme_definition = stored_def(id), mode = paste0("open: training batch, asked for ", n),
+      theme_definition = stored_def(id), mode = paste0(if (is.null(closed)) "open" else "closed", ": training batch, asked for ", n),
       n_proposed = as.integer(res$n_asked), n_kept = nrow(res$proposed), n_discarded = nrow(res$dropped)))
     if (nrow(res$proposed) > 0) {
       first <- max(c(0L, store$proposed_codes$segment_id)) + 1L
@@ -359,8 +403,9 @@ ai_page_server <- function(input, output, session, store) {
   #   Accept   -> the row stays, status becomes "accepted" (with your wording of the code)
   #   Reject   -> the row is removed and the pair is kept in store$ai_feedback, with your reason
   #   Not sure -> the row is removed, nothing is recorded
-  reject_reasons <- c("quote does not match the code", "quote too generic or broad",
-                      "code does not match the theme", "code too generic or broad", "other")
+  # Two ready-made reasons (tick none, one or both) plus a box to explain in your own words. At least one of the two is needed.
+  # Reasons about the theme (or anything else) are best written in the box.
+  reject_reasons <- c("quote does not match the code", "quote too generic or broad")
 
   theme_rows <- reactive({                            # every AI row of the chosen theme
     id <- theme_id()
@@ -419,7 +464,8 @@ ai_page_server <- function(input, output, session, store) {
       class = "mt-3",
       card_header(paste0("Review proposed quotes for theme '", th_name, "'")),
       if (!is.null(b)) tagList(
-        p(class = "small text-muted mb-2", paste0("Last batch: ", qc_summarise_batch(b), " Model: ", b$model, ".")),
+        p(class = "small text-muted mb-2", paste0("Last batch: ", qc_summarise_batch(b), " Model: ", b$model, ".",
+                                                                if (!is.null(b$stop)) paste0(" Stopped because ", b$stop, " (", b$passes, if (b$passes == 1) " request" else " requests", ").") else "")),
         lapply(b$notes, function(n) div(class = "alert alert-warning py-2 small", n)),
         if (nrow(b$dropped) > 0) tags$details(
           class = "small text-muted mb-2",
@@ -484,9 +530,13 @@ ai_page_server <- function(input, output, session, store) {
   qf_server(input, output, session, store, list(
     fake_questions = function() !is.null(getOption("qcoder.ask_questions"))))
 
+  st_server(input, output, session, store, list(
+    is_ready = function() isTRUE(!is.null(getOption("qcoder.ask_subthemes")) ||
+                                   (!is.null(ollama()) && ollama()$ok && nz(input$ai_model)))))
+
   ai_full_server(input, output, session, store, list(
     theme_id = theme_id, stored_def = stored_def, fake_model = fake_model,
-    full_state = full_state, theme_material = theme_material, segments = scope_segments))
+    full_state = full_state, theme_material = theme_material, segments = scope_segments, closed_spec = closed_spec, is_closed = is_closed))
 
   reject_id <- reactiveVal(NULL)                      # the card whose Reject box is open
 
@@ -497,6 +547,15 @@ ai_page_server <- function(input, output, session, store) {
     if (a$act == "accept") {
       code <- trimws(if (is.null(a$code)) "" else a$code)
       if (!nzchar(code)) { showNotification("The code name can't be empty.", type = "warning"); return() }
+      if (is_closed()) {                              # closed coding: the code must stay one of the theme's codes
+        allowed <- qc_closed_spec(store$theme_codes, store$themes, row$theme_id, store$code_defs)$code
+        canon   <- qc_closed_match(code, allowed)
+        if (is.na(canon)) {
+          showNotification("In closed coding the code must be one of the theme's codes. Pick one of them, or reject the quote.", type = "warning", duration = 8)
+          return()
+        }
+        code <- canon
+      }
       hit <- store$proposed_codes$segment_id == a$id
       store$proposed_codes$code[hit]   <- code
       store$proposed_codes$status[hit] <- "accepted"
@@ -509,9 +568,11 @@ ai_page_server <- function(input, output, session, store) {
         title = "Reject this quote and code",
         p(class = "small text-muted", style = "white-space: pre-wrap;",
           paste0("\"", qc_trunc(row$quote, 300), "\" coded as \"", row$code, "\"")),
-        radioButtons("ai_reject_reason", "Why? (the AI is told this in the next batch)",
-                     choices = reject_reasons, selected = character(0)),
-        textInput("ai_reject_note", "Short note (optional)", width = "100%"),
+        p(class = "small", "Tick a reason, write your own, or both. The AI is told this in the next batch."),
+        checkboxGroupInput("ai_reject_reason", NULL, choices = reject_reasons, selected = character(0)),
+        textAreaInput("ai_reject_note", "Explain in your own words",
+                      placeholder = "For example: this code does not fit the theme, or the quote is about something else.",
+                      rows = 3, width = "100%"),
         footer = tagList(modalButton("Cancel"),
                          actionButton("ai_reject_confirm", "Reject", class = "btn-danger")),
         easyClose = TRUE))
@@ -520,6 +581,9 @@ ai_page_server <- function(input, output, session, store) {
 
   observeEvent(input$ai_reject_confirm, {
     sid <- reject_id(); req(sid)
+    if (length(input$ai_reject_reason) == 0 && !nzchar(trimws(input$ai_reject_note %||% ""))) {
+      showNotification("Tick a reason or write one before rejecting.", type = "warning"); return()
+    }
     row <- store$proposed_codes[store$proposed_codes$segment_id == sid, ]
     removeModal(); reject_id(NULL)
     if (nrow(row) != 1) return()
@@ -530,7 +594,7 @@ ai_page_server <- function(input, output, session, store) {
       qcoder_file_name = row$qcoder_file_name,
       quote            = row$quote,
       code             = row$code,                    # the code as the AI proposed it
-      reason           = if (is.null(input$ai_reject_reason)) "" else input$ai_reject_reason,
+      reason           = paste(input$ai_reject_reason, collapse = "; "),
       note             = trimws(if (is.null(input$ai_reject_note)) "" else input$ai_reject_note),
       model            = sub("^AI: ", "", row$coder),
       created          = as.character(Sys.time())))

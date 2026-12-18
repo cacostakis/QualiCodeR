@@ -52,6 +52,7 @@ qc_write_project_folder <- function(proj) {
     dplyr::left_join(dplyr::rename(proj$code_defs, code_definition = definition), by = "code") |>
     dplyr::left_join(doc_info, by = "qcoder_file_name")
   csv(flat, "quotes_for_analysis.csv")
+  try(csv(qc_cooccurrence(proj$codes, themes_of), "codes_cooccurrence.csv"), silent = TRUE)    # an extra table: a problem here never stops Save
 
   writeLines(c(
     "QualiCodeR project folder",
@@ -63,6 +64,8 @@ qc_write_project_folder <- function(proj) {
     "",
     "Start with quotes_for_analysis.csv: one row per coded quote, with its code, theme(s), coder, status,",
     "interview question and the details of its document.",
+    "codes_cooccurrence.csv: one row per overlap of two quotes with different codes, listed twice (code A as code_1 and as",
+    "code_2), with both quotes' positions and text, the overlapping text, and the themes. Filter code_1 to see all co-occurrences.",
     "",
     "Note: documents.csv holds each document's full text in one cell. Excel shows at most 32,767 characters",
     "of a cell, so very long documents look cut off there. The file itself is complete."),

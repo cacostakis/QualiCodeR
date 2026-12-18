@@ -51,7 +51,7 @@ make_doc <- function(text, meta, file_name, source_file) {
 # Empty versions of the two theme tables (used at start-up and when opening older projects)
 empty_themes      <- function() tibble::tibble(theme_id = integer(), theme = character(),
                                                parent_id = integer(), created = character(),
-                                               definition = character())
+                                               definition = character(), source = character())   # source: "" = made by a person, "AI: model" = made by the AI (Find sub-themes)
 
 # Df for empty code definitions
 empty_code_defs   <- function() tibble::tibble(code = character(), definition = character())
@@ -147,6 +147,8 @@ read_qcoder_project <- function(path) {
   if (is.null(proj$theme_codes)) proj$theme_codes <- empty_theme_codes()
   if (!is.null(proj$themes) && !"definition" %in% names(proj$themes))   # older files: no theme definitions
     proj$themes$definition <- rep("", nrow(proj$themes))
+  if (!is.null(proj$themes) && !"source" %in% names(proj$themes))       # older files: every theme was made by a person
+    proj$themes$source <- rep("", nrow(proj$themes))
   
   if (is.null(proj$code_defs)) proj$code_defs <- empty_code_defs()      # older files: no code definitions
   if (!"status" %in% names(proj$codes))                     # older files: every quote was made by a person = accepted
@@ -181,28 +183,26 @@ context_parts <- function(text, start, end, n_words = 100) {
 }
 
 
-# Combine overlapping quotes of one code (used after a merge so a code never has overlapping quotes)
+# Where quotes of one code cover overlapping text (used after a merge, so a code never has overlapping quotes),
+# ONE is kept exactly as it was (its own span, coder and status):
+#   - an accepted quote (a person's, or an AI quote you accepted) beats an unreviewed AI quote
+#   - otherwise the quote that starts earlier is kept
+# Comments on a dropped quote are added to the kept one, so nothing you wrote is lost.
 merge_overlaps <- function(codes, files, code_name) {
-  hit   <- codes$code == code_name
-  fixed <- codes[hit, ] |>
-    dplyr::arrange(qcoder_file_name, char_start) |>
-    dplyr::group_by(qcoder_file_name) |>
-    dplyr::mutate(grp = cumsum(char_start > dplyr::lag(cummax(char_end), default = 0L))) |>
-    dplyr::group_by(qcoder_file_name, grp) |>
-    dplyr::summarise(
-      segment_id = min(segment_id),
-      char_start = min(char_start),
-      char_end   = max(char_end),
-      code       = dplyr::first(code),
-      comment    = paste(unique(comment[!is.na(comment) & comment != ""]), collapse = "\n"),
-      created    = min(created),
-      coder      = dplyr::first(coder),
-      status     = dplyr::if_else(any(status == "accepted"), "accepted", dplyr::first(status)),
-      .groups    = "drop"
-    )
-  texts <- files$qcoder_text[match(fixed$qcoder_file_name, files$qcoder_file_name)]
-  fixed$quote <- substr(texts, fixed$char_start, fixed$char_end)
-  dplyr::bind_rows(codes[!hit, ], dplyr::select(fixed, -grp)) |>
+  hit  <- codes$code == code_name
+  mine <- codes[hit, ]
+  mine <- mine[order(mine$qcoder_file_name, mine$status != "accepted", mine$char_start, mine$segment_id), ]   # best first
+  keep <- rep(FALSE, nrow(mine))
+  for (i in seq_len(nrow(mine))) {
+    k <- which(keep & mine$qcoder_file_name == mine$qcoder_file_name[i] &
+                 mine$char_start <= mine$char_end[i] & mine$char_end >= mine$char_start[i])
+    if (length(k) == 0) { keep[i] <- TRUE; next }
+    c_i <- mine$comment[i]
+    if (!is.na(c_i) && nzchar(c_i) && !isTRUE(grepl(c_i, mine$comment[k[1]], fixed = TRUE)))
+      mine$comment[k[1]] <- if (is.na(mine$comment[k[1]]) || mine$comment[k[1]] == "") c_i
+                            else paste(mine$comment[k[1]], c_i, sep = "\n")
+  }
+  dplyr::bind_rows(codes[!hit, ], mine[keep, ]) |>
     dplyr::arrange(segment_id)
 }
 

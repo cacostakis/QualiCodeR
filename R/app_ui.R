@@ -53,17 +53,25 @@ app_ui <- function() {
          File type <strong>'wide .csv'</strong> assumes that each row is equivalent to one 'case' or interview. The file will be formated to a long .csv, and you will select the columns which are codable text, in addition to the 'case' identity column. A new .csv file will be created for each row using the case identity name from that case column.<br>
          <strong>To open a saved project</strong>, do not upload it here: click the folder icon in the strip on the left and choose the project file. That is <strong>project.rds</strong> inside a project folder, or a single <strong>.rds</strong> file saved by an older version of the app.")),
       
-      # fileInput()
-        # UI: inside accordion_panel("1. Upload data", value = "upload", ...)
-      radioButtons(
-        inputId  = "file_type",
-        label    = "File type",
-        choices  = c("Word (.docx)" = "docx", "Long .csv" = "csv_long", "Wide .csv" = "csv_wide"),
-        selected = "docx"
+      # Two fold-outs, only ONE open at a time (uploading is open at the start)
+      accordion(
+        id = "upload_side", multiple = FALSE, open = "Upload files",
+        accordion_panel(
+          "Upload files", icon = icon("file-arrow-up"),
+          radioButtons(
+            inputId  = "file_type",
+            label    = "File type",
+            choices  = c("Word (.docx)" = "docx", "Long .csv" = "csv_long", "Wide .csv" = "csv_wide"),
+            selected = "docx"
+            ),
+          uiOutput("file_ui"),   # fileInput is rebuilt when the radio button changes
+          actionButton("upload_btn", "Upload")
         ),
-      uiOutput("file_ui"),   # fileInput is rebuilt when the radio button changes
-      actionButton("upload_btn", "Upload"),
-      questions_ui()                           # interview questionnaires (R/questions.R)
+        accordion_panel(
+          "Interview questionnaires (optional)", icon = icon("circle-question"),
+          questions_ui()                       # interview questionnaires (R/questions.R)
+        )
+      )
     ),
      
   # NAV-BAR PAGE 1:  DOCUMENT VIEWER
@@ -145,7 +153,9 @@ app_ui <- function() {
           div(class = "qc-dock d-flex gap-1",
             actionButton("q_accept",  NULL, icon = icon("check"),     title = "Accept the selected unreviewed quote(s)"),
             actionButton("q_context", NULL, icon = icon("book-open"), title = "See the quote in context"),
+            actionButton("q_span", NULL, icon = icon("left-right"), title = "Adjust where the selected quote starts and ends"),
             actionButton("q_comment", NULL, icon = icon("comment"),   title = "Add comment"),
+            actionButton("q_recode", NULL, icon = icon("tag"), title = "Change the code of the selected quote(s)"),
             actionButton("q_coder", NULL, icon = icon("user"), title = "Change coder of the selected quote(s)"),
             actionButton("q_delete",  NULL, icon = icon("trash"),     title = "Delete selected quote(s)")
           )

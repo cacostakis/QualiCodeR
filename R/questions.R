@@ -203,8 +203,6 @@ questions_mark_ui <- function() {
 
 questions_ui <- function() {
   tagList(
-    hr(),
-    h4("Interview questionnaires (optional)"),
     p(class = "text-muted",
       "If your interviews follow a script, enter its questions here and say which documents use it. ",
       "Later you can mark where each question sits in a document, and have the AI code only the questions you choose."),

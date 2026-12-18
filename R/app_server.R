@@ -398,6 +398,7 @@ display_tbl <- reactive({
   link <- store$theme_codes |>
     dplyr::inner_join(th, by = "theme_id") |>
     dplyr::select(theme, code)
+  shown <- codes_shown()                                      # the quotes the filters let through
   code_rows <- function(df, parent, depth) {
     if (nrow(df) == 0) return(NULL)
     tibble::tibble(kind = "code", name = df$code, parent = parent, depth = depth,
@@ -409,8 +410,12 @@ display_tbl <- reactive({
     kids <- kids[order(tolower(kids$theme)), ]
     purrr::map(seq_len(nrow(kids)), function(i) {
       id   <- kids$theme_id[i]; t <- kids$theme[i]
+      # a theme's numbers: its quotes (a quote with two codes of the theme counts once) and the documents they sit in,
+      # including everything in its sub-themes
+      in_theme <- shown[shown$code %in% link$code[link$theme %in% c(t, th$theme[th$theme_id %in% th_descendants(th, id)])], ]
       head <- tibble::tibble(kind = "theme", name = t, parent = NA_character_, depth = depth,
-                             n_codes = NA_integer_, n_cases = NA_integer_, themes = "")
+                             n_codes = dplyr::n_distinct(in_theme$segment_id), n_cases = dplyr::n_distinct(in_theme$qcoder_file_name),
+                             themes = "")
       if (t %in% collapsed()) return(head)                    # folded: hide everything underneath
       mine <- dplyr::filter(s, code %in% link$code[link$theme == t])
       dplyr::bind_rows(head, dplyr::bind_rows(walk(id, depth + 1L)), code_rows(mine, t, depth + 1L))
@@ -463,8 +468,8 @@ output$codebook_tbl <- DT::renderDT({
   
   tibble::tibble(
     `Code name`         = name_html,
-    `Code frequency`    = ifelse(d$kind == "theme", "", as.character(d$n_codes)),
-    `Frequency by case` = ifelse(d$kind == "theme", "", as.character(d$n_cases)),
+    `Number of quotes`  = as.character(d$n_codes),
+    `Frequency by case` = as.character(d$n_cases),
     Level               = ifelse(d$kind == "theme", "Theme", "Code"),
     Theme               = esc(d$themes),
     Coder               = esc(dplyr::coalesce(d$coders, "")),
@@ -1344,6 +1349,8 @@ observeEvent(input$autosave_data, {
   showNotification("Session restored.", duration = 3)
 })
   
+quote_edit_server(input, output, session, store)   # change the code of a quote (R/quote_edit.R)
+span_adjust_server(input, output, session, store)  # adjust where a quote starts and ends (R/span_adjust.R)
 questions_server(input, output, session, store)    # interview questionnaires, on the Upload page (R/questions.R)
 ai_page_server(input, output, session, store)      # 4. AI open coding page (R/ai_page.R)
 

@@ -20,6 +20,7 @@
 
 qc_status_unreviewed <- "unreviewed"               # the one place this word is set
 qc_mode_full         <- "open: full text"             # how a fully coded document is marked in the run log
+qc_mode_full_closed  <- "closed: full text"           # the same for closed coding (a theme can be done once of each kind)
 
 ai_full_server <- function(input, output, session, store, h) {
 
@@ -34,9 +35,12 @@ ai_full_server <- function(input, output, session, store, h) {
   output$ai_full_note <- renderUI({
     if (job$active) return(p(class = "small mt-3", "The full run is going. See the progress box in the corner."))
     id <- h$theme_id()
+    closed <- h$is_closed()                           # closed coding needs no training: the codebook is enough
     n_examples <- if (is.null(id)) 0L else nrow(h$theme_material(id)$examples)
     tagList(
-      if (!nzchar(h$full_state())) p(class = "small mt-3 mb-0", style = if (n_examples == 0) "color: var(--qcoder-warn);" else NULL,
+      if (!nzchar(h$full_state()) && closed) p(class = "small mt-3 mb-0",
+        "The AI will use the codes already in this theme.")
+      else if (!nzchar(h$full_state())) p(class = "small mt-3 mb-0", style = if (n_examples == 0) "color: var(--qcoder-warn);" else NULL,
         if (n_examples == 0) paste0("Caution: there are no coded or accepted quotes for this theme in the text you chose, so the AI has only the theme ",
                                     "definition to go on. Train the model or code some text in this theme first for better results.")
         else paste0("The AI will learn from ", n_examples, " quote(s) already coded or accepted for this theme in the text you chose.")),
@@ -49,10 +53,10 @@ ai_full_server <- function(input, output, session, store, h) {
   # Which of the chosen stretches of text were already fully coded for a theme by an earlier full run
   # (from the run log). A stretch is one question's answer in one document, or a whole document.
   # An older log line without a question means the whole document was coded.
-  seg_done <- function(id, segs) {
+  seg_done <- function(id, segs, mode = qc_mode_full) {
     r <- store$ai_runs
     if (nrow(segs) == 0 || !"qcoder_file_name" %in% names(r)) return(logical(nrow(segs)))
-    r <- r[r$theme_id == id & r$mode == qc_mode_full & !is.na(r$qcoder_file_name), ]
+    r <- r[r$theme_id == id & r$mode == mode & !is.na(r$qcoder_file_name), ]
     qk <- if ("qkey" %in% names(r)) r$qkey else rep(NA_character_, nrow(r))
     vapply(seq_len(nrow(segs)), function(i)
       any(r$qcoder_file_name == segs$qcoder_file_name[i] & (is.na(qk) | qk == segs$qkey[i])), logical(1))
@@ -67,11 +71,13 @@ ai_full_server <- function(input, output, session, store, h) {
     ctx    <- qc_num_ctx(if (fake) NULL else model)
     theme  <- store$themes$theme[store$themes$theme_id == id][1]
     mat    <- h$theme_material(id)
-    prompt <- qc_system_prompt(theme, h$stored_def(id), mat$examples, mat$bad, ctx)
+    closed <- h$closed_spec(id)                       # NULL = open coding; otherwise the only codes the AI may use
+    prompt <- qc_system_prompt(theme, h$stored_def(id), mat$examples, mat$bad, ctx, closed)
     segs   <- h$segments()                            # the text chosen under "Text to code" (all text if nothing is chosen)
-    done   <- seg_done(id, segs)
+    mode   <- if (is.null(closed)) qc_mode_full else qc_mode_full_closed
+    done   <- seg_done(id, segs, mode)
     todo   <- if (skip_done) segs[!done, ] else segs
-    list(model = model, ctx = ctx, theme = theme, mat = mat, prompt = prompt,
+    list(model = model, ctx = ctx, theme = theme, mat = mat, prompt = prompt, closed = closed, mode = mode,
          n_done = sum(done), n_all = nrow(segs), segs = todo,
          groups = qs_requests(todo, qc_piece_chars(nchar(prompt$text), ctx)))   # one element = one request to the model
   }
@@ -112,7 +118,7 @@ ai_full_server <- function(input, output, session, store, h) {
              strong(length(unique(plan$segs$qcoder_file_name))), " document(s). That takes ",
              strong(length(plan$groups)), " request(s) to the model."),
       if (nzchar(plan$prompt$note)) p(class = "small", style = "color: var(--qcoder-warn);", plan$prompt$note),
-      if (nrow(plan$mat$examples) == 0) div(class = "alert alert-warning py-2 small",
+      if (is.null(plan$closed) && nrow(plan$mat$examples) == 0) div(class = "alert alert-warning py-2 small",
         "Caution: there are no coded or accepted quotes for this theme in the text you chose, so the AI has only the theme definition to go on. ",
         "For better results, train the model or code some text in this theme first."))
   })
@@ -120,12 +126,12 @@ ai_full_server <- function(input, output, session, store, h) {
   # Add rows to the code table (only those not already there) and put their codes inside the theme.
   # Returns how many rows were really added.
   key <- function(d) paste(d$qcoder_file_name, d$char_start, d$char_end, tolower(trimws(d$code)), sep = " | ")
-  add_rows <- function(rows, status, coder, theme_id) {
+  add_rows <- function(rows, status, coder, theme_id, link = TRUE) {
     if (nrow(rows) == 0) return(0L)
     codes_all <- unique(rows$code)
-    store$theme_codes <- dplyr::bind_rows(
+    if (link) store$theme_codes <- dplyr::bind_rows(
       store$theme_codes, tibble::tibble(theme_id = rep(theme_id, length(codes_all)), code = codes_all)) |>
-      dplyr::distinct()                               # the AI coded FOR this theme, so its codes sit inside the theme
+      dplyr::distinct()                               # the AI coded FOR this theme, so its codes sit inside the theme (closed coding: they already do)
     rows$status <- rep(status, nrow(rows))
     rows$coder  <- coder
     rows <- rows[!duplicated(key(rows)) & !key(rows) %in% key(store$codes), ]
@@ -148,6 +154,8 @@ ai_full_server <- function(input, output, session, store, h) {
     st$def     <- h$stored_def(id)
     st$model   <- plan$model
     st$ctx     <- plan$ctx
+    st$closed  <- plan$closed                         # closed coding: the codes the AI may use (NULL = open coding)
+    st$mode    <- plan$mode
     st$prompt  <- plan$prompt                         # the instructions: written once, the same for every request
     st$mat     <- plan$mat                            # codes with quotes, rejected examples, what is already coded
     st$docs    <- store$files
@@ -161,16 +169,18 @@ ai_full_server <- function(input, output, session, store, h) {
     st$warm    <- FALSE
     st$kept    <- tibble::tibble(qcoder_file_name = character(), char_start = integer(), char_end = integer(), code = character())
     st$n_added <- 0L; st$n_skipped <- 0L; st$reasons <- character(); st$streak <- 0L; st$last_error <- ""
+    st$splits <- 0L; st$n0 <- length(plan$groups)       # requests cut in two after a timeout; the progress bar's length
     st$started <- Sys.time()
 
     # the AI quotes you accepted while training go into the code table straight away
     trained <- plan$mat$accepted
-    st$n_trained <- add_rows(trained, "accepted", paste0(trained$coder, rep(paste0(" | ", st$theme), nrow(trained))), id)
+    st$n_trained <- add_rows(trained, "accepted", paste0(trained$coder, rep(paste0(" | ", st$theme), nrow(trained))), id, link = is.null(st$closed))
 
     st$progress <- shiny::Progress$new(session, min = 0, max = length(st$queue))
     st$progress$set(value = 0, message = "Coding the full text",
                     detail = paste0("Request 1 of ", length(st$queue), " is with the model..."))
     shinyjs::show("ai_full_cancel"); shinyjs::disable("ai_generate")
+    st$awake <- qc_awake_start(input)                 # the computer is asked not to sleep until the run is over
     job$active <- TRUE
   })
 
@@ -183,6 +193,7 @@ ai_full_server <- function(input, output, session, store, h) {
     not_done <- failed_docs()
     paste0(
       "Full run for '", st$theme, "' ", how, " after ", mins, " min. ",
+      if (st$splits > 0) paste0(st$splits, " request(s) took too long for the model and were cut into smaller ones. ") else "",
       "Added to the code table: ", st$n_added, " new quote(s) as '", qc_status_unreviewed, "' and ",
       st$n_trained, " trained quote(s) as 'accepted'.",
       if (st$n_skipped > 0) paste0(" ", st$n_skipped, " were already in the code table and were skipped.") else "",
@@ -193,6 +204,7 @@ ai_full_server <- function(input, output, session, store, h) {
 
   stop_run <- function() {                            # tidy up the screen, whether finished or stopped
     if (!is.null(st$progress)) { st$progress$close(); st$progress <- NULL }
+    qc_awake_stop(st$awake); st$awake <- NULL
     shinyjs::hide("ai_full_cancel"); shinyjs::enable("ai_generate")
     job$active <- FALSE
   }
@@ -221,16 +233,27 @@ ai_full_server <- function(input, output, session, store, h) {
       withCallingHandlers(
         qc_generate_batch(st$docs, st$theme, st$def, st$model,
                           existing = existing, round = 0L, num_ctx = st$ctx,
-                          chunks = st$groups[[k]], prompt = st$prompt,
-                          request = paste0("Code every part of the text below that clearly relates to the theme. ",
+                          chunks = st$groups[[k]], prompt = st$prompt, closed = st$closed,
+                          request = paste0("Code every individual idea in the text below that ", if (is.null(st$closed)) "relates to the theme" else "fits one of the allowed codes",
+                                           ". A rich sentence can carry more than one idea: give each its own code. ",
                                            "There is no limit on the number of quotes: keep going until nothing more ",
-                                           "in the text fits the theme. If nothing fits, answer with an empty excerpts list.")),
+                                           "in the text fits. If nothing fits, answer with an empty excerpts list.")),
         message = function(m) { notes <<- c(notes, trimws(conditionMessage(m))); invokeRestart("muffleMessage") }),
       error = function(e) { notes <<- c(notes, paste("The model's answer could not be used:", conditionMessage(e))); NULL })
     bad_answer <- grep("could not be used", notes, value = TRUE)
     st$tries[k] <- st$tries[k] + 1L
 
-    if (length(bad_answer) > 0 || is.null(res)) {     # no usable answer for this piece
+    timed_out <- length(bad_answer) > 0 && any(grepl("time(d)?[ -]?out", bad_answer, ignore.case = TRUE))
+    halves    <- if (timed_out) qs_split_group(st$groups[[k]]) else NULL
+    if (!is.null(halves)) {                           # too slow for one request: cut it in smaller ones (not a failure)
+      new <- length(st$groups) + seq_along(halves)
+      st$groups <- c(st$groups, halves)
+      st$ok     <- c(st$ok, logical(length(halves))); st$tries <- c(st$tries, integer(length(halves)))
+      st$ok[k]  <- TRUE                               # this request is replaced by the smaller ones
+      st$queue  <- c(st$queue, new)
+      st$splits <- st$splits + 1L
+      st$streak <- 0L
+    } else if (length(bad_answer) > 0 || is.null(res)) {     # no usable answer for this piece
       st$streak <- st$streak + 1L; st$last_error <- if (length(bad_answer) > 0) bad_answer[1] else "no answer"
       if (st$tries[k] == 1L) {                        # try it once more, at the end
         st$queue <- c(st$queue, k)
@@ -241,7 +264,7 @@ ai_full_server <- function(input, output, session, store, h) {
       found <- res$proposed
       if (nrow(found) > 0) {                          # into the code table NOW, so a later stop cannot lose them
         st$kept <- dplyr::bind_rows(st$kept, found)
-        n <- add_rows(found, qc_status_unreviewed, rep(paste0("AI: ", st$model, " | ", st$theme), nrow(found)), st$id)
+        n <- add_rows(found, qc_status_unreviewed, rep(paste0("AI: ", st$model, " | ", st$theme), nrow(found)), st$id, link = is.null(st$closed))
         st$n_added <- st$n_added + n; st$n_skipped <- st$n_skipped + (nrow(found) - n)
       }
       if (nrow(res$dropped) > 0) st$reasons <- c(st$reasons, res$dropped$reason)
@@ -255,7 +278,7 @@ ai_full_server <- function(input, output, session, store, h) {
         if (!all(st$ok[holds])) next
         store$ai_runs <- dplyr::bind_rows(store$ai_runs, tibble::tibble(
           run_id = max(c(0L, store$ai_runs$run_id)) + 1L, created = as.character(Sys.time()), model = st$model,
-          theme_id = st$id, theme_definition = st$def, mode = qc_mode_full,
+          theme_id = st$id, theme_definition = st$def, mode = st$mode,
           qcoder_file_name = sg$qcoder_file_name, qkey = sg$qkey,
           n_proposed = NA_integer_, n_discarded = NA_integer_,          # not counted per stretch
           n_kept = sum(vapply(same, function(j) sum(st$kept$qcoder_file_name == sg$qcoder_file_name &
@@ -269,19 +292,21 @@ ai_full_server <- function(input, output, session, store, h) {
       last(paste0(report("stopped because the model failed 3 times in a row"), " Last message: ", st$last_error))
       showNotification("The full run stopped because the model is not answering. What was found so far is kept.",
                        type = "error", duration = 10)
+      qc_chime(session, input)
       return(FALSE)
     }
     if (st$pos >= length(st$queue)) {                 # finished
       stop_run()
       last(report("finished"))
       showNotification(paste0("Full run finished: ", st$n_added + st$n_trained, " quote(s) added to the code table."), duration = 8)
+      qc_chime(session, input)
       return(FALSE)
     }
 
     n    <- length(st$queue)
     per  <- as.numeric(difftime(Sys.time(), st$started, units = "mins")) / st$pos
     left <- per * (n - st$pos)
-    st$progress$set(value = min(st$pos, length(st$groups)), detail = paste0(
+    st$progress$set(value = min(st$pos, st$n0), detail = paste0(
       "Request ", st$pos + 1L, " of ", n, " is with the model",
       if (st$tries[st$queue[st$pos + 1L]] > 0) " (second try)" else "", ". ",
       if (left < 1) "Less than a minute" else paste("About", round(left), if (round(left) == 1) "minute" else "minutes"),

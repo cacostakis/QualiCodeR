@@ -23,8 +23,11 @@ qf_default_guidance <- function() paste(
   "The interviewer often words a question differently from the script, splits it up, or adds a lead-in.",
   "For each question, find where it is FIRST asked.",
   "Quote the interviewer's whole question exactly as it appears in the text, including the speaker label in front of it if there is one.",
-  "If several places could be where a question is first asked, give up to 3 of them, with rank 1 for the one most likely to be the first time it is asked.",
-  "If a question was not asked, return nothing for it.",
+  "Give the 3 best candidate places for each question that was asked, as 3 separate matches with rank 1, 2 and 3.",
+  "Rank 1 is the place most likely to be the FIRST time the question is asked; rank 2 and 3 are the next best alternatives, so the researcher can compare them.",
+  "The 3 places must be different interviewer turns in different parts of the text.",
+  "Give fewer than 3 only if the text has fewer interviewer turns that could plausibly be that question.",
+  "If a question was never asked at all, return nothing for it.",
   sep = "\n")
 
 # Everything the model is told before it sees the text: your guidance, the speaker label, the questions.
@@ -34,8 +37,9 @@ qf_prompt <- function(guidance, label, questions) {
     if (nzchar(trimws(label))) paste0("\nIn this text the interviewer's lines start with: ", trimws(label), "\n") else "",
     "\nQUESTIONS (number, then the wording in the questionnaire)\n",
     paste0("Q", questions$q_no, ". ", questions$question, collapse = "\n"),
-    "\n\nAnswer in the required JSON format: a list of matches. Each match has the question number, a rank ",
-    "(1 = most likely), and the quote copied EXACTLY, character for character, from the text. Never paraphrase.\n")
+    "\n\nAnswer in the required JSON format: a list of matches, up to 3 per question. Each match has the question number, a rank ",
+    "(1 = most likely the first time it is asked, then 2, then 3), and the quote copied EXACTLY, character for character, from the text. ",
+    "Never paraphrase.\n")
 }
 
 qf_schema <- function() list(
@@ -279,21 +283,23 @@ qf_server <- function(input, output, session, store, h) {
       store$questions <- all
       st$n_found <- st$n_found + length(unique(c0$q_no)); st$n_none <- st$n_none + sum(!qs$q_no %in% c0$q_no)
     }
-    if (st$i >= length(st$docs)) { stop_run("finished"); showNotification("Finished looking for the questions.", duration = 6); return(FALSE) }
+    if (st$i >= length(st$docs)) { stop_run("finished"); showNotification("Finished looking for the questions.", duration = 6); qc_chime(session, input); return(FALSE) }
     st$progress$set(value = st$i, detail = paste0("Document ", st$i + 1L, " of ", length(st$docs), " is with the model. ",
                                                   st$n_found, " question(s) with suggestions so far."))
     TRUE
   }
 
   # ---- the suggestions, as cards ----
-  ctx_html <- function(txt, start, end, n_words = 30) {      # the suggestion highlighted inside its surrounding text
+  # The suggestion highlighted inside its surrounding text. Enough text on both sides to judge it: what was said
+  # before, and what follows (which is what would become the answer to the question if you accept it).
+  ctx_html <- function(txt, start, end, n_words = 70) {
     esc <- htmltools::htmlEscape
     ctx <- context_parts(txt, start, end, n_words = n_words)
-    p(class = "mt-1 mb-2", style = "white-space: pre-wrap; line-height: 1.6;", HTML(paste0(
-      "<span style='opacity: 0.6;'>", if (ctx$cut_before) "... " else "", esc(ctx$before), "</span>",
-      "<mark style='background-color: rgba(var(--qcoder-q-rgb), 0.35); color: inherit; padding: 1px 2px; border-radius: 3px;'>",
+    p(class = "mt-1 mb-2", style = "white-space: pre-wrap; line-height: 1.7;", HTML(paste0(
+      "<span style='opacity: 0.8;'>", if (ctx$cut_before) "… " else "", esc(ctx$before), "</span>",
+      "<mark style='background-color: rgba(var(--qcoder-q-rgb), 0.45); color: inherit; padding: 1px 2px; border-radius: 3px; font-weight: 600;'>",
       esc(ctx$quote), "</mark>",
-      "<span style='opacity: 0.6;'>", esc(ctx$after), if (ctx$cut_after) " ..." else "", "</span>")))
+      "<span style='opacity: 0.8;'>", esc(ctx$after), if (ctx$cut_after) " …" else "", "</span>")))
   }
   card_btn <- function(label, act, id, class) tags$button(
     type = "button", class = paste("btn btn-sm", class),
@@ -323,7 +329,8 @@ qf_server <- function(input, output, session, store, h) {
               div(tags$strong(style = "color: var(--qcoder-q);", paste0("Q", n, ". ")), wording(n)),
               lapply(seq_len(nrow(qc)), function(i) div(
                 class = "border-top mt-2 pt-2",
-                div(class = "small text-muted", paste0("Place ", i, " of ", nrow(qc), " in the document"),
+                div(class = "small text-muted", paste0("Place ", i, " of ", nrow(qc), " in the document, about ",
+                                                       round(100 * qc$char_start[i] / max(1L, nchar(txt))), "% of the way through"),
                     if (qc$rank[i] == 1 && nrow(qc) > 1) tags$span(class = "badge bg-primary ms-2", "AI's best guess")),
                 ctx_html(txt, qc$char_start[i], qc$char_end[i]),
                 # (space kept here for controls to move the start and end of the selected text; not built yet)

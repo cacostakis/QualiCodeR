@@ -117,10 +117,10 @@ qc_examples_block <- function(examples, budget_chars = 6000) {
   n_sent <- sum(lengths(picked))
   list(
     text = paste0(
-      "\nCODES ALREADY IN THIS THEME, each with example quotes the researcher coded or accepted.\n",
-      "Read the quotes to understand what each code means. Reuse a code name exactly when a new passage means the same thing; ",
-      "otherwise make a new, clearly different code. Do not give a quote below the same code again ",
-      "(a different code on the same text is fine when it carries a second idea).\n\n",
+      "\nCODES ALREADY IN THIS THEME, each with example quotes from the researcher's codebook.\n",
+      "Read the quotes to understand what each code means. When a new idea means the same as one of these codes, use that code name exactly; ",
+      "only when the idea is really different make a new code. Reusing a code is not a reason to code less: still give every passage that fits. ",
+      "Do not give a quote below the same code again (a different code on the same text is fine when it carries a second idea).\n\n",
       paste(blocks, collapse = "\n\n"), "\n"),
     note = if (length(keys) < length(keys_all) || n_sent < nrow(ex))
       paste0("To fit the model's memory, the AI was shown all ", length(keys), " codes but only ",
@@ -148,10 +148,13 @@ qc_rejected_block <- function(bad_examples, budget_chars = 3000) {
 # How much room the examples get depends on the model's memory (`num_ctx`, in tokens; 1 token is about 3.5 characters):
 # up to about a third for codes with quotes, a tenth for rejected examples. The rest is for the text to code and the answer.
 # Returns list(text = the instructions, note = what did not fit, "" if everything did).
-qc_system_prompt <- function(theme, definition, examples = NULL, bad_examples = NULL, num_ctx = 8192) {
-  ex  <- qc_examples_block(examples,     budget_chars = floor(0.35 * num_ctx * 3.5))
+qc_system_prompt <- function(theme, definition, examples = NULL, bad_examples = NULL, num_ctx = 8192, closed = NULL) {
+  # `closed`: NULL for open coding; or a table of the allowed codes (code, definition) for closed coding (R/ai_closed.R)
+  ex  <- if (is.null(closed)) qc_examples_block(examples, budget_chars = floor(0.35 * num_ctx * 3.5))
+         else qc_closed_block(closed, examples, budget_chars = floor(0.35 * num_ctx * 3.5))
   bad <- qc_rejected_block(bad_examples, budget_chars = floor(0.10 * num_ctx * 3.5))
-  list(text = qc_build_prompt(theme, definition, ex$text, bad$text),
+  list(text = if (is.null(closed)) qc_build_prompt(theme, definition, ex$text, bad$text)
+             else qc_closed_prompt(theme, definition, ex$text, bad$text),
        note = trimws(paste(ex$note, bad$note)))
 }
 
@@ -165,14 +168,16 @@ qc_build_prompt <- function(theme, definition, examples_text = "", rejected_text
 THEME: ", theme, "
 THEME DEFINITION: ", definition, "
 
-Task: from the numbered text chunks you are sent, pick passages that speak to this theme and give each a short code.
+Task: from the numbered text chunks you are sent, find the passages that relate to this theme and its definition, and code each INDIVIDUAL IDEA in them. Every idea gets its own code and the quote that supports it.
 
 Guidance (use judgement; these are preferences, not rigid rules):
-- A code name is usually 1 to 6 words, descriptive of what the passage says, not a full sentence. Codes should be easy to tell apart.
-- One code describes ONE idea. If the same text carries two distinct ideas, give it two codes: use the same quote, or overlapping quotes, once for each code. Prefer two simple codes over one code that mixes ideas.
+- Look for individual ideas. A single sentence can hold more than one idea: when a sentence is rich and carries several clear ideas, give each idea its own code (the same quote, or overlapping quotes, once for each code). Do not skip an idea because the sentence already has a code.
+- One code describes ONE idea. Prefer two simple codes over one code that mixes ideas.
+- Work in this order for each idea: first copy the quote, then name the idea, then check the codes already listed below. If one of them already names the same idea, use that exact name instead of making a new one. Reusing a name never means giving fewer quotes: still code every passage that fits.
+- Name codes with a very descriptive, concrete phrase that says what the quote shows and adds no meaning of its own. A phrase of a few words is often enough. Do not interpret, judge or generalise beyond the quote.
 - Copy each quote EXACTLY, character for character, from its chunk. Never paraphrase or fix typos.
 - A quote must be long enough to understand the ONE idea it is coded for. That is usually 1 to 2 sentences, and sometimes more. A quote is never longer than 600 characters (about 100 words): if the idea runs longer than that, choose the part that carries it best. If one sentence is vague on its own (for example \"I don't know\"), include the explanation around it. If the text has odd or missing punctuation, choose a self-contained passage.
-- Only use passages that clearly relate to the theme. If nothing in the chunks fits, still answer in the required JSON format, with an empty excerpts list.
+- Only use passages that relate to the theme and its definition. If nothing in the chunks fits, still answer in the required JSON format, with an empty excerpts list.
 ", good, bad)
 }
 
@@ -235,9 +240,12 @@ qc_split_docs <- function(docs, piece_chars, overlap_chars = 600) {
 
 # How long a piece of text may be (in characters), given the instructions already written and the model's memory.
 # Room is kept for the answer too: the model copies quotes out of the text, so the answer can be about half as long as the text.
+# A piece is also never longer than options(qcoder.piece_chars) (default 4000 characters, about 1 page): a slow local model
+# answers a short piece in a few minutes, so one request never runs for ages and little is lost if one fails or the computer
+# sleeps. The instructions and example quotes are the same in every request, so Ollama does not have to re-read them each time.
 qc_piece_chars <- function(system_chars, num_ctx) {
   tokens_for_text <- (num_ctx - 400 - system_chars / 3.5) / 1.5
-  max(2000, floor(tokens_for_text * 3.5))
+  min(max(2000, floor(tokens_for_text * 3.5)), as.integer(getOption("qcoder.piece_chars", 4000L)))
 }
 
 qc_answer_schema <- function() list(
@@ -245,24 +253,41 @@ qc_answer_schema <- function() list(
   properties = list(excerpts = list(
     type = "array",
     items = list(
-      type = "object", required = list("chunk", "code", "quote"),
-      properties = list(
+      type = "object", required = list("chunk", "quote", "code"),
+      properties = list(                       # the order matters: the model writes the quote first, then names it
         chunk = list(type = "integer", description = "Number of the chunk the quote comes from"),
-        code  = list(type = "string",  description = "Short descriptive code name, about 1 to 6 words"),
-        quote = list(type = "string",  description = "Exact verbatim text copied from that chunk"))))))
+        quote = list(type = "string",  description = "Exact verbatim text copied from that chunk"),
+        code  = list(type = "string",  description = "Descriptive, concrete code name for the one idea in the quote (an existing code name when the same idea is already coded)"))))))
+
+# Read the model's JSON answer. If it was cut off in the middle (the model ran out of room to write), keep everything
+# up to the last complete item instead of losing the whole answer.
+qc_parse_answer <- function(txt) {
+  ans <- tryCatch(jsonlite::fromJSON(txt, simplifyVector = FALSE), error = function(e) NULL)
+  if (!is.null(ans)) return(ans)
+  ends <- rev(as.integer(gregexpr("}", txt, fixed = TRUE)[[1]])); ends <- ends[ends > 0]
+  for (p in utils::head(ends, 300)) for (closer in c("]}", "}", "]}}")) {
+    ans <- tryCatch(jsonlite::fromJSON(paste0(substr(txt, 1, p), closer), simplifyVector = FALSE), error = function(e) NULL)
+    if (!is.null(ans)) { attr(ans, "cut") <- TRUE; return(ans) }
+  }
+  stop("the answer was not valid JSON", call. = FALSE)
+}
 
 qc_ask_ollama <- function(system, user, model, base_url = "http://localhost:11434", num_ctx = qc_num_ctx(model, base_url),
                           schema = qc_answer_schema()) {       # the shape the answer must have
   resp <- httr2::request(paste0(base_url, "/api/chat")) |>
     httr2::req_body_json(list(
       model = model, stream = FALSE, format = schema,
-      options  = list(temperature = 0.3, num_ctx = num_ctx),
+      # num_predict: the most the model may WRITE. It stops a model that loops (writing the same quote again and again)
+      # from running until the wait limit; the complete quotes written before the stop are kept (see qc_parse_answer).
+      options  = list(temperature = 0.3, num_ctx = num_ctx, num_predict = as.integer(getOption("qcoder.max_output_tokens", 4096L))),
       messages = list(list(role = "system", content = system), list(role = "user", content = user)))) |>
-    httr2::req_timeout(900) |>
+    httr2::req_timeout(getOption("qcoder.timeout", 900)) |>   # seconds to wait for an answer (a full run halves a request that times out)
     httr2::req_error(body = function(r) tryCatch(httr2::resp_body_json(r)$error, error = function(e) NULL)) |>
     httr2::req_perform()
   out <- httr2::resp_body_json(resp)
-  ans <- jsonlite::fromJSON(out$message$content, simplifyVector = FALSE)
+  ans <- qc_parse_answer(out$message$content)
+  if (isTRUE(attr(ans, "cut")))
+    message("The model's answer was cut off at its length limit. The complete quotes before the cut were kept.")
   attr(ans, "tokens_in") <- out$prompt_eval_count          # how many tokens of the prompt the model really read
   ans
 }
@@ -276,14 +301,16 @@ qc_generate_batch <- function(docs, theme, definition, model, n = 5,
                               examples = NULL, bad_examples = NULL, existing = NULL,
                               round = 1L, chunk_chars = 900, n_chunks = 3, ask = NULL,
                               base_url = "http://localhost:11434", num_ctx = qc_num_ctx(model, base_url),
-                              chunks = NULL, request = NULL, prompt = NULL) {
+                              chunks = NULL, request = NULL, prompt = NULL, closed = NULL) {
+  # `closed`: leave NULL for open coding; or the codes the AI may use (code, definition), see R/ai_closed.R
   # `prompt`: leave NULL to write the instructions here; or hand in the result of qc_system_prompt() (the full run
   #           writes them once and reuses them for every request)
-  # `n`: only used in the request line ("Propose up to n quotes"). Every quote the model returns is checked; none is cut off.
+  # `n`: only used in the request line ("Propose n quotes"). Every quote the model returns is checked; none is cut off.
   # `chunks`: leave NULL to pick n_chunks chunks at random; or hand in rows of qc_chunk_docs() to read exactly those
-  # `request`: the first line of the message to the model; leave NULL for "Propose up to n quotes with codes."
+  # `request`: the first line of the message to the model; leave NULL for "Propose n quotes with codes ..."
   if (is.null(ask)) ask <- getOption("qcoder.ask")                # test hook: options(qcoder.ask = function(system, user) ...)
-  if (is.null(ask)) ask <- function(system, user) qc_ask_ollama(system, user, model, base_url, num_ctx)
+  if (is.null(ask)) ask <- function(system, user) qc_ask_ollama(system, user, model, base_url, num_ctx,
+    schema = if (is.null(closed)) qc_answer_schema() else qc_answer_schema_closed(closed$code))
   if (is.null(chunks)) {                                  # training: a few passages picked at random
     all_chunks <- qc_chunk_docs(docs, chunk_chars)
     if (nrow(all_chunks) == 0) stop("No text found in the documents.")
@@ -296,9 +323,9 @@ qc_generate_batch <- function(docs, theme, definition, model, n = 5,
     ifelse(!is.na(sel$context) & nzchar(sel$context),
            paste0("(This text is the answer to the interview question: \"", sel$context,
                   "\". The question is context only: never quote it.)\n"), "") else ""
-  blk    <- if (is.null(prompt)) qc_system_prompt(theme, definition, examples, bad_examples, num_ctx) else prompt
+  blk    <- if (is.null(prompt)) qc_system_prompt(theme, definition, examples, bad_examples, num_ctx, closed) else prompt
   system <- blk$text
-  user   <- paste0(if (is.null(request)) paste0("Propose up to ", n, " quotes with codes.") else request,
+  user   <- paste0(if (is.null(request)) paste0("Propose ", n, " quotes with codes, spread over the chunks. Code individual ideas: a rich sentence can carry more than one. Give fewer only if the chunks really hold fewer ideas that fit the theme.") else request,
                    "\n\nTEXT CHUNKS\n\n",
                    paste0("[CHUNK ", sel$chunk_no, "]\n", ctx_line, sel$text, collapse = "\n\n"))
   tokens <- ceiling((nchar(system) + nchar(user)) / 3.5)  # rough guess: about 3.5 characters per token
@@ -327,6 +354,15 @@ qc_generate_batch <- function(docs, theme, definition, model, n = 5,
     code <- trimws(as.character(props$code[i]))
     ch   <- sel[sel$chunk_no == props$chunk[i], ]
     if (is.na(code) || !nzchar(code)) { drop(i, "no code name"); next }
+    if (is.null(closed) && !is.null(examples) && nrow(examples) > 0) {   # open coding: a name that is already in the theme is written as it is there
+      known <- qc_closed_match(code, unique(examples$code))
+      if (!is.na(known)) code <- known
+    }
+    if (!is.null(closed)) {                                   # closed coding: only the allowed codes, spelled as in the codebook
+      canon <- qc_closed_match(code, closed$code)
+      if (is.na(canon)) { drop(i, "code is not one of the allowed codes"); next }
+      code <- canon
+    }
     if (nrow(ch) != 1)                { drop(i, "unknown chunk number"); next }
     used <- have$char_start[have$qcoder_file_name == ch$qcoder_file_name & have$code == code] - ch$start + 1
     loc  <- qc_locate_quote(ch$text, props$quote[i], used)
