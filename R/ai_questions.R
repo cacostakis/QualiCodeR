@@ -22,7 +22,7 @@ qf_default_guidance <- function() paste(
   "You are finding where an interviewer asks each question of an interview questionnaire.",
   "The interviewer often words a question differently from the script, splits it up, or adds a lead-in.",
   "For each question, find where it is FIRST asked.",
-  "Quote the interviewer's whole question exactly as it appears in the text, including the speaker label in front of it if there is one.",
+  "Mark the interviewer's whole question, including the speaker label in front of it if there is one.",
   "Give the 3 best candidate places for each question that was asked, as 3 separate matches with rank 1, 2 and 3.",
   "Rank 1 is the place most likely to be the FIRST time the question is asked; rank 2 and 3 are the next best alternatives, so the researcher can compare them.",
   "The 3 places must be different interviewer turns in different parts of the text.",
@@ -31,7 +31,16 @@ qf_default_guidance <- function() paste(
   sep = "\n")
 
 # Everything the model is told before it sees the text: your guidance, the speaker label, the questions.
-qf_prompt <- function(guidance, label, questions) {
+qf_prompt <- function(guidance, label, questions, by_line = FALSE) {
+  if (by_line) return(paste0(
+    trimws(guidance), "\n",
+    if (nzchar(trimws(label))) paste0("\nIn this text the interviewer's lines start with: ", trimws(label), "\n") else "",
+    "\nQUESTIONS (number, then the wording in the questionnaire)\n",
+    paste0("Q", questions$q_no, ". ", questions$question, collapse = "\n"),
+    "\n\nEvery line of the text starts with its line number in square brackets. Do NOT copy any text. For each question that was asked, ",
+    "answer with the number of the line where the interviewer's question starts (first_line) and the line where it ends (last_line; the same ",
+    "number when it is one line). Up to 3 matches per question: rank 1 = most likely the FIRST time it is asked, then 2, then 3. ",
+    "Answer in the required JSON format.\n"))
   paste0(
     trimws(guidance), "\n",
     if (nzchar(trimws(label))) paste0("\nIn this text the interviewer's lines start with: ", trimws(label), "\n") else "",
@@ -53,11 +62,23 @@ qf_schema <- function() list(
         rank     = list(type = "integer", description = "1 for the most likely place, then 2, then 3"),
         quote    = list(type = "string",  description = "The interviewer's question, copied exactly from the text"))))))
 
+qf_schema_lines <- function() list(
+  type = "object", required = list("matches"),
+  properties = list(matches = list(
+    type = "array",
+    items = list(
+      type = "object", required = list("question", "rank", "first_line", "last_line"),
+      properties = list(
+        question   = list(type = "integer", description = "Number of the questionnaire question"),
+        rank       = list(type = "integer", description = "1 for the most likely place, then 2, then 3"),
+        first_line = list(type = "integer", description = "Number of the line where the interviewer's question starts"),
+        last_line  = list(type = "integer", description = "Number of the line where it ends (same as first_line for one line)"))))))
+
 # Look for the questions in ONE document. `questions`: a table with q_no and question (only the ones to look for).
 # Returns list(cands = a table with q_no, rank, char_start, char_end; failed = TRUE if the model gave no usable answer;
 #              error = the model's message if it failed).
 # Test hook: options(qcoder.ask_questions = function(system, user) ...) answers instead of Ollama.
-qf_find_in_doc <- function(doc_name, doc_text, questions, guidance, label = "", model,
+qf_find_by_quote <- function(doc_name, doc_text, questions, guidance, label = "", model,
                            base_url = "http://localhost:11434", num_ctx = qc_num_ctx(model, base_url), ask = NULL) {
   if (is.null(ask)) ask <- getOption("qcoder.ask_questions")
   if (is.null(ask)) ask <- function(system, user) qc_ask_ollama(system, user, model, base_url, num_ctx, schema = qf_schema())
@@ -91,6 +112,79 @@ qf_find_in_doc <- function(doc_name, doc_text, questions, guidance, label = "", 
       dplyr::mutate(rank = dplyr::row_number()) |> dplyr::ungroup()
   } else cands <- tibble::tibble(q_no = integer(), rank = integer(), char_start = integer(), char_end = integer())
   list(cands = cands, failed = failed, error = error)
+}
+
+
+# FAST WAY (used whenever the document has one sentence per line, as the app's documents do): the model is shown the text with
+# a number in front of every line and only answers with line NUMBERS. It copies no text, so its answer is tiny (a few seconds
+# instead of minutes), nothing can be mis-copied, and a quote is never "not found". A request that times out is split in
+# halves and tried again. What was found before a failure is always kept.
+# Step 1: cut the document into requests. Returns NULL when the document is not one sentence per line (then the older way is used).
+qf_line_plan <- function(doc_name, doc_text, questions, guidance, label = "", num_ctx) {
+  ls <- c(1L, as.integer(stringr::str_locate_all(doc_text, "\n")[[1]][, "end"]) + 1L)
+  if (length(ls) < 3) return(NULL)
+  le <- c(ls[-1] - 2L, nchar(doc_text))                                # each line ends just before its line break
+  ok <- which(le >= ls & nzchar(trimws(stringr::str_sub(doc_text, ls, le))))
+  system <- qf_prompt(guidance, label, questions, by_line = TRUE)
+  pieces <- qc_split_docs(tibble::tibble(qcoder_file_name = doc_name, qcoder_text = doc_text),
+                          qc_piece_chars(nchar(system), num_ctx))
+  list(text = doc_text, ls = ls, le = le, system = system, questions = questions,
+       idx = lapply(seq_len(nrow(pieces)), function(k) ok[ls[ok] >= pieces$start[k] & ls[ok] <= pieces$end[k]]))
+}
+
+# Step 2: ONE request (one piece). A request that times out is split in halves and tried again.
+# Returns list(found = list of tables, failed, error).
+qf_line_request <- function(plan, idx, ask, depth = 0L) {
+  if (length(idx) == 0) return(list(found = list(), failed = FALSE, error = ""))
+  ls <- plan$ls; le <- plan$le
+  user <- paste0("INTERVIEW TEXT (every line starts with its line number)\n\n",
+                 paste0("[", idx, "] ", stringr::str_sub(plan$text, ls[idx], le[idx]), collapse = "\n"))
+  raw <- tryCatch(ask(plan$system, user), error = function(e) e)
+  if (inherits(raw, "error")) {
+    msg <- conditionMessage(raw)
+    if (grepl("time(d)?[ -]?out", msg, ignore.case = TRUE) && length(idx) >= 20 && depth < 3L) {
+      h  <- length(idx) %/% 2L
+      r1 <- qf_line_request(plan, idx[seq_len(h)], ask, depth + 1L)
+      r2 <- qf_line_request(plan, idx[-seq_len(h)], ask, depth + 1L)
+      return(list(found = c(r1$found, r2$found), failed = r1$failed || r2$failed, error = paste(c(r1$error, r2$error), collapse = " ")))
+    }
+    return(list(found = list(), failed = TRUE, error = msg))
+  }
+  out <- list()
+  for (m in raw$matches %||% list()) {
+    q <- suppressWarnings(as.integer(m$question %||% NA))
+    a <- suppressWarnings(as.integer(m$first_line %||% NA))
+    b <- suppressWarnings(as.integer(m$last_line %||% NA))
+    if (is.na(q) || !q %in% plan$questions$q_no || is.na(a) || !a %in% idx) next
+    if (is.na(b) || b < a || b > a + 5L || !b %in% idx) b <- a          # a question is not longer than a few lines
+    out[[length(out) + 1]] <- tibble::tibble(q_no = q, rank = suppressWarnings(as.integer(m$rank %||% 9L)),
+                                             char_start = ls[a], char_end = le[b])
+  }
+  list(found = out, failed = FALSE, error = "")
+}
+
+# Step 3: everything found in the document's requests -> at most 3 places per question
+qf_line_finish <- function(found) {
+  cands <- dplyr::bind_rows(found)
+  if (nrow(cands) == 0) return(tibble::tibble(q_no = integer(), rank = integer(), char_start = integer(), char_end = integer()))
+  cands$rank[is.na(cands$rank)] <- 9L
+  cands |>
+    dplyr::arrange(q_no, rank, char_start) |>
+    dplyr::distinct(q_no, char_start, char_end, .keep_all = TRUE) |>
+    dplyr::group_by(q_no) |> dplyr::slice_head(n = 3) |>
+    dplyr::mutate(rank = dplyr::row_number()) |> dplyr::ungroup()
+}
+
+qf_find_in_doc <- function(doc_name, doc_text, questions, guidance, label = "", model,
+                           base_url = "http://localhost:11434", num_ctx = qc_num_ctx(model, base_url), ask = NULL, by_line = NULL) {
+  plan <- NULL
+  if (is.null(by_line)) by_line <- is.null(ask) && is.null(getOption("qcoder.ask_questions"))
+  if (isTRUE(by_line)) plan <- qf_line_plan(doc_name, doc_text, questions, guidance, label, num_ctx)
+  if (is.null(plan)) return(qf_find_by_quote(doc_name, doc_text, questions, guidance, label, model, base_url, num_ctx, ask))
+  if (is.null(ask)) ask <- function(system, user) qc_ask_ollama(system, user, model, base_url, num_ctx, schema = qf_schema_lines())
+  found <- list(); failed <- FALSE; error <- ""
+  for (idx in plan$idx) { r <- qf_line_request(plan, idx, ask); found <- c(found, r$found); failed <- failed || r$failed; error <- paste(error, r$error) }
+  list(cands = qf_line_finish(found), failed = failed, error = trimws(error))
 }
 
 # The speaker label in front of a question belongs to the marked text. If the model quoted the question
@@ -238,7 +332,8 @@ qf_server <- function(input, output, session, store, h) {
     st$todo     <- s$grid[s$grid$todo, ]
     st$docs     <- unique(st$todo$doc)
     st$questions <- s$questions
-    st$i <- 0L; st$warm <- FALSE; st$n_found <- 0L; st$n_none <- 0L; st$failed <- character(); st$started <- Sys.time()
+    st$i <- 0L; st$cur <- NULL; st$warm <- FALSE; st$n_found <- 0L; st$n_none <- 0L; st$failed <- character(); st$started <- Sys.time()
+    st$awake <- qc_awake_start(input)                   # the computer stays awake while the AI works
     st$progress <- shiny::Progress$new(session, min = 0, max = length(st$docs))
     st$progress$set(value = 0, message = "Finding interview questions", detail = paste0("Document 1 of ", length(st$docs), " is with the model..."))
     shinyjs::show("qf_cancel")
@@ -246,13 +341,15 @@ qf_server <- function(input, output, session, store, h) {
   })
 
   stop_run <- function(how) {
+    cur <- st$cur; st$cur <- NULL                       # cancelled in the middle of a document: keep what it already found
+    if (!is.null(cur) && length(cur$found) > 0) save_doc(cur, list(cands = qf_line_finish(cur$found), failed = TRUE, error = "cancelled"))
     if (!is.null(st$progress)) { st$progress$close(); st$progress <- NULL }
-    shinyjs::hide("qf_cancel"); job$active <- FALSE
+    shinyjs::hide("qf_cancel"); job$active <- FALSE; qc_awake_stop(st$awake); st$awake <- NULL
     mins <- round(as.numeric(difftime(Sys.time(), st$started, units = "mins")), 1)
     last(paste0("Run ", how, " after ", mins, " min: ", st$i, " of ", length(st$docs), " document(s) read. Suggestions for ",
                 st$n_found, " question(s); no match found for ", st$n_none, ".",
                 if (length(st$failed) > 0) paste0(" The model gave no usable answer for: ", paste(st$failed, collapse = ", "),
-                                                  ". Click 'Find the questions' again to retry these.") else ""))
+                                                  ". The model said: ", substr(st$last_error %||% "", 1, 200), " Click 'Find the questions' again to retry these; what was found is kept.") else ""))
   }
   observeEvent(input$qf_cancel, { if (job$active) { stop_run("cancelled"); showNotification("Cancelled. What was found is kept.", duration = 5) } })
 
@@ -261,31 +358,65 @@ qf_server <- function(input, output, session, store, h) {
     if (isTRUE(isolate(one_document()))) invalidateLater(200)
   })
 
-  one_document <- function() {                        # returns TRUE while there is more to do
-    if (!st$warm) { st$warm <- TRUE; return(TRUE) }
-    st$i <- st$i + 1L
-    doc  <- st$docs[st$i]
-    qs   <- st$questions[st$questions$q_no %in% st$todo$q_no[st$todo$doc == doc], ]
-    txt  <- store$files$qcoder_text[store$files$qcoder_file_name == doc][1]
-    res  <- tryCatch(qf_find_in_doc(doc, txt, qs, st$guidance, st$label, st$model, num_ctx = st$ctx),
-                     error = function(e) list(cands = NULL, failed = TRUE, error = conditionMessage(e)))
-    if (isTRUE(res$failed) || is.null(res$cands)) {
-      st$failed <- c(st$failed, doc)                  # not recorded as searched, so the next run tries again
+  # One REQUEST per turn (not one document), so between two requests the page is free: you can accept or reject
+  # suggestions while the AI is still reading. `st$cur` is the document being read.
+  save_doc <- function(cur, res) {                      # put what was found in the project, once per document
+    doc <- cur$doc; qs <- cur$qs; txt <- cur$txt
+    all <- store$questions; now <- as.character(Sys.time()); c0 <- res$cands
+    if (nrow(c0) > 0) {                                  # found places are kept even when a request of this document failed
+      key_old <- paste(all$candidates$qcoder_file_name, all$candidates$script_id, all$candidates$q_no, all$candidates$char_start, all$candidates$char_end)
+      c0 <- c0[!paste(doc, st$id, c0$q_no, c0$char_start, c0$char_end) %in% key_old, ]
+    }
+    if (nrow(c0) > 0) all$candidates <- dplyr::bind_rows(all$candidates, tibble::tibble(
+      cand_id = max(c(0L, all$candidates$cand_id)) + seq_len(nrow(c0)), qcoder_file_name = doc, script_id = st$id,
+      q_no = c0$q_no, char_start = c0$char_start, char_end = c0$char_end,
+      quote = stringr::str_sub(txt, c0$char_start, c0$char_end), rank = c0$rank, model = st$model, created = now))
+    if (isTRUE(res$failed)) {
+      st$failed <- c(st$failed, doc); st$last_error <- res$error %||% ""   # not recorded as searched, so the next run tries again
     } else {
-      all <- store$questions; now <- as.character(Sys.time()); c0 <- res$cands
-      if (nrow(c0) > 0) all$candidates <- dplyr::bind_rows(all$candidates, tibble::tibble(
-        cand_id = max(c(0L, all$candidates$cand_id)) + seq_len(nrow(c0)), qcoder_file_name = doc, script_id = st$id,
-        q_no = c0$q_no, char_start = c0$char_start, char_end = c0$char_end,
-        quote = stringr::str_sub(txt, c0$char_start, c0$char_end), rank = c0$rank, model = st$model, created = now))
       all$searched <- dplyr::bind_rows(all$searched, tibble::tibble(
         qcoder_file_name = doc, script_id = st$id, q_no = qs$q_no,
-        n_found = vapply(qs$q_no, function(n) sum(c0$q_no == n), integer(1)), created = now))
-      store$questions <- all
-      st$n_found <- st$n_found + length(unique(c0$q_no)); st$n_none <- st$n_none + sum(!qs$q_no %in% c0$q_no)
+        n_found = vapply(qs$q_no, function(n) sum(res$cands$q_no == n), integer(1)), created = now))
+      st$n_found <- st$n_found + length(unique(res$cands$q_no)); st$n_none <- st$n_none + sum(!qs$q_no %in% res$cands$q_no)
     }
-    if (st$i >= length(st$docs)) { stop_run("finished"); showNotification("Finished looking for the questions.", duration = 6); qc_chime(session, input); return(FALSE) }
-    st$progress$set(value = st$i, detail = paste0("Document ", st$i + 1L, " of ", length(st$docs), " is with the model. ",
-                                                  st$n_found, " question(s) with suggestions so far."))
+    store$questions <- all
+  }
+
+  one_document <- function() {                        # returns TRUE while there is more to do
+    if (!st$warm) { st$warm <- TRUE; return(TRUE) }
+    if (is.null(st$cur)) {                              # start the next document
+      st$i <- st$i + 1L
+      doc <- st$docs[st$i]
+      qs  <- st$questions[st$questions$q_no %in% st$todo$q_no[st$todo$doc == doc], ]
+      txt <- store$files$qcoder_text[store$files$qcoder_file_name == doc][1]
+      plan <- if (is.null(getOption("qcoder.ask_questions")))
+        tryCatch(qf_line_plan(doc, txt, qs, st$guidance, st$label, st$ctx), error = function(e) NULL) else NULL
+      st$cur <- list(doc = doc, qs = qs, txt = txt, plan = plan, k = 0L, found = list(), failed = FALSE, error = "")
+      if (is.null(plan)) {                              # not one sentence per line (or a test model): the whole document at once
+        res <- tryCatch(qf_find_in_doc(doc, txt, qs, st$guidance, st$label, st$model, num_ctx = st$ctx),
+                        error = function(e) list(cands = NULL, failed = TRUE, error = conditionMessage(e)))
+        if (is.null(res$cands)) res$cands <- tibble::tibble(q_no = integer(), rank = integer(), char_start = integer(), char_end = integer())
+        save_doc(st$cur, res); st$cur <- NULL
+      }
+    } else {                                            # one more request for the current document
+      cur <- st$cur; cur$k <- cur$k + 1L
+      ask <- function(system, user) qc_ask_ollama(system, user, st$model, "http://localhost:11434", st$ctx, schema = qf_schema_lines())
+      r <- tryCatch(qf_line_request(cur$plan, cur$plan$idx[[cur$k]], ask),
+                    error = function(e) list(found = list(), failed = TRUE, error = conditionMessage(e)))
+      cur$found <- c(cur$found, r$found); cur$failed <- cur$failed || r$failed; cur$error <- paste(cur$error, r$error)
+      st$cur <- cur
+      if (cur$k >= length(cur$plan$idx)) {
+        save_doc(cur, list(cands = qf_line_finish(cur$found), failed = cur$failed, error = trimws(cur$error))); st$cur <- NULL
+      }
+    }
+    if (is.null(st$cur) && st$i >= length(st$docs)) {
+      stop_run("finished"); showNotification("Finished looking for the questions.", duration = 6); qc_chime(session, input); return(FALSE)
+    }
+    cur <- st$cur
+    st$progress$set(value = st$i - (if (is.null(cur)) 0L else 1L) + (if (is.null(cur)) 0 else cur$k / max(1L, length(cur$plan$idx))),
+      detail = paste0("Document ", if (is.null(cur)) st$i + 1L else st$i, " of ", length(st$docs),
+                      if (!is.null(cur) && !is.null(cur$plan)) paste0(", part ", cur$k + 1L, " of ", length(cur$plan$idx)) else "",
+                      " is with the model. ", st$n_found, " question(s) with suggestions so far. You can review suggestions meanwhile."))
     TRUE
   }
 

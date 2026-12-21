@@ -251,6 +251,32 @@ Shiny.addCustomMessageHandler('hold_range', function(x) {
   Shiny.setInputValue('sel', {start: x.start, end: x.end}, {priority: 'event'});
 });
  
+// ---- "Go to text": wait until the right document is painted, select the quote, scroll to it ----
+Shiny.addCustomMessageHandler('goto_quote', function(x) {
+  var tries = 0;
+  (function wait() {
+    var box = document.getElementById('doc_view');
+    var ready = box && qcoderIdx && box.firstChild && box.firstChild.nodeType === 3 && qcoderIdx.length - 1 === x.n;
+    if (!ready) { if (++tries < 40) setTimeout(wait, 150); return; }
+    Shiny.setInputValue('hl_pos', {pos: x.start}, {priority: 'event'});
+    Shiny.setInputValue('hl_codesel', x.id, {priority: 'event'});
+    setTimeout(function() {
+      var node = box.firstChild, a = Math.max(0, x.start - 1);
+      var r = new Range(); r.setStart(node, qcoderIdx[a]); r.setEnd(node, qcoderIdx[Math.min(qcoderIdx.length - 1, x.end)]);
+      var rect = r.getBoundingClientRect();
+      for (var p = box; p; p = p.parentElement) {          // scroll the nearest scrolling box so the quote sits in the upper third
+        var oy = getComputedStyle(p).overflowY;
+        if (p.scrollHeight > p.clientHeight + 2 && (oy === 'auto' || oy === 'scroll')) {
+          p.scrollTop += rect.top - p.getBoundingClientRect().top - p.clientHeight / 3;
+          break;
+        }
+      }
+      rect = r.getBoundingClientRect();
+      if (rect.top < 0 || rect.top > window.innerHeight) window.scrollBy(0, rect.top - window.innerHeight / 3);
+    }, 250);
+  })();
+});
+
 // ---- A plain click (no drag) on the text: tell the server which character was clicked ----
 var qcoderDown = null;
 $(document).on('mousedown', '#doc_view', function(e) { qcoderDown = [e.clientX, e.clientY]; });

@@ -867,8 +867,24 @@ observeEvent(input$q_context, {
   ))
   showModal(modalDialog(
     title = paste0(row$code, " | ", row$qcoder_file_name),
-    body, size = "l", easyClose = TRUE, footer = modalButton("Close")
+    body, size = "l", easyClose = TRUE,
+    footer = tagList(actionButton("q_goto", "Go to text", icon = icon("arrow-right"), class = "btn-primary"),
+                     modalButton("Close"))
   ))
+  goto_id(ids)
+})
+
+# "Go to text": open the document viewer on this quote's document, highlight the quote and scroll to it
+goto_id <- reactiveVal(NULL)
+observeEvent(input$q_goto, {
+  id  <- goto_id(); req(id)
+  row <- store$codes[store$codes$segment_id == id, ]; req(nrow(row) == 1)
+  txt <- store$files$qcoder_text[store$files$qcoder_file_name == row$qcoder_file_name][1]
+  removeModal()
+  show_page("go_step2")
+  updateSelectInput(session, "active_file", selected = row$qcoder_file_name)
+  session$sendCustomMessage("goto_quote", list(id = row$segment_id, start = row$char_start, end = row$char_end,
+                                               n = nchar(txt)))
 })
 
 
